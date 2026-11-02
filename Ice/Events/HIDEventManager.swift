@@ -33,13 +33,17 @@ final class HIDEventManager: ObservableObject {
     /// swallowing an unrelated one later.
     private var heldBackReleaseUntil: ContinuousClock.Instant?
 
-    /// Where the last left mouse button press landed, in Core Graphics coordinates. A drag
-    /// is reported only once the pointer has moved, so this is the point the item was taken by.
-    private var leftMouseDownLocation: CGPoint?
+    /// Where the last left mouse button press landed. A drag is reported only once the pointer
+    /// has moved, so this is the point the item was taken by.
+    private var leftMouseDownLocation: MouseLocation?
 
     /// The application item a Command-drag on the macOS 27 bar picked up, once it is known
     /// (see `beginMenuBarItemDrag27`).
     private var menuBarItemDragPick27: Task<PickedMenuBarItem27?, Never>?
+
+    /// Counts the Command-drags on the macOS 27 bar, so a pick that is read after its drag
+    /// ended does not reveal the sections for it.
+    private var menuBarItemDragNumber27 = 0
 
     /// Whether ``systemItemClickTap`` is running (see `updateSystemItemClickTap`).
     private var isSystemItemClickTapRunning = false
@@ -117,7 +121,11 @@ final class HIDEventManager: ObservableObject {
         }
         switch event.type {
         case .leftMouseDown:
-            leftMouseDownLocation = MouseHelpers.locationCoreGraphics
+            // A press while a drag is still open means its release never came: MenuBarAgent
+            // crashed in the middle of it (seen 2026-11-02). Left open, the next release was read
+            // as that old drag's drop, and moved whatever it had picked to another section.
+            abandonMenuBarItemDrag()
+            leftMouseDownLocation = .current
             handleShowOnClick(appState: appState, screen: screen)
             handleSmartRehide(with: event, appState: appState, screen: screen)
         case .rightMouseDown:
@@ -509,13 +517,29 @@ extension HIDEventManager {
         }
     }
 
+    /// Forgets a drag whose release never arrived, without reading a drop for it.
+    private func abandonMenuBarItemDrag() {
+        guard isDraggingMenuBarItem else {
+            return
+        }
+        isDraggingMenuBarItem = false
+        menuBarItemDragPick27 = nil
+        menuBarItemDragNumber27 += 1
+    }
+
     // MARK: Handle Menu Bar Item Drag Start
 
+    /// Only a drag that began on the bar counts. Judged by where the pointer is now, any
+    /// Command-drag that crossed the bar did: a background window moved by its title bar, or a
+    /// selection dragged upwards, revealed every section, the always-hidden one among them, and
+    /// nothing rehid it, since no section was shown through `show()`.
     private func handleMenuBarItemDragStart(with event: NSEvent, appState: AppState, screen: NSScreen) {
         guard
             !isDraggingMenuBarItem,
             event.modifierFlags.contains(.command),
-            isMouseInsideMenuBar(appState: appState, screen: screen)
+            let start = leftMouseDownLocation,
+            let startScreen = bestScreen(for: start),
+            isMouseInsideMenuBar(appState: appState, screen: startScreen, at: start)
         else {
             return
         }
@@ -523,19 +547,26 @@ extension HIDEventManager {
         isDraggingMenuBarItem = true
 
         if #available(macOS 27.0, *) {
-            // Before the reveal, which moves the items under the point the drag began at.
+            // The sections are revealed once the pick is known, and only for an application's item.
             beginMenuBarItemDrag27(appState: appState)
+            return
         }
 
-        if appState.settings.advanced.showAllSectionsOnUserDrag {
-            for section in appState.menuBarManager.sections {
-                section.controlItem.state = .showSection
-            }
-            if #available(macOS 27.0, *) {
-                // On macOS 27 the sections are drawn by the concealer, not by Ice's dividers,
-                // and setting the control items' state directly does not reach it.
-                appState.concealer27.update()
-            }
+        showAllSectionsForDrag(appState: appState)
+    }
+
+    /// Shows every section for the length of a drag, if the user wants that.
+    private func showAllSectionsForDrag(appState: AppState) {
+        guard appState.settings.advanced.showAllSectionsOnUserDrag else {
+            return
+        }
+        for section in appState.menuBarManager.sections {
+            section.controlItem.state = .showSection
+        }
+        if #available(macOS 27.0, *) {
+            // On macOS 27 the sections are drawn by the concealer, not by Ice's dividers,
+            // and setting the control items' state directly does not reach it.
+            appState.concealer27.update()
         }
     }
 
@@ -557,36 +588,70 @@ extension HIDEventManager {
     /// persists the order itself (measured on macOS 27.0.1, 2026-10-23). Ice does not follow the
     /// item, it only needs to know whose it is, so that the drop can say which section the user
     /// meant (see ``resolveMenuBarItemDrop27(appState:)``). The point is the one the button went
-    /// down at, tested against the frames Ice cached for the drawn items; only when none of them
-    /// is under it is the bar read again. Ice's own control items and MenuBarAgent's system items
-    /// are never picked: neither belongs to a section.
+    /// down at, tested against a fresh read of the bar. Ice's own control items and MenuBarAgent's
+    /// system items are never picked: neither belongs to a section.
+    ///
+    /// Only a drag that picked an application's item reveals the sections, and only then is its
+    /// drop read. A Command-drag of a Control Centre item, the camera's among them, sends
+    /// MenuBarAgent into an update loop it crashes out of ("Reached 1000 updates, which is likely
+    /// an infinite loop"), with or without Ice running (macOS 27.0.1, 2026-11-02). Ice used to
+    /// reveal every section for such a drag, and after the restart its cached frames were stale,
+    /// put Stats under the camera, and the drop moved Stats to the hidden section. So the cache is
+    /// not used: the read waits for MenuBarAgent's own items, whose frames are current, and the
+    /// point is tested against them first.
     @available(macOS 27.0, *)
     private func beginMenuBarItemDrag27(appState: AppState) {
-        guard let point = leftMouseDownLocation ?? MouseHelpers.locationCoreGraphics else {
+        guard let point = leftMouseDownLocation?.coreGraphics else {
             menuBarItemDragPick27 = nil
             return
         }
         let concealer = appState.concealer27
         let displayBounds = Self.displayBounds27(containing: point)
-        let cached = Self.applicationItems27(
-            appState.itemManager.itemCache.managedItems,
-            concealedPIDs: concealer.concealedPIDs,
-            displayBounds: displayBounds
-        )
-        if let hit = Self.applicationItem27(at: point, in: cached) {
-            menuBarItemDragPick27 = Task { PickedMenuBarItem27(bundleID: hit.bundleID, frame: hit.frame) }
-            return
-        }
+        menuBarItemDragNumber27 += 1
+        let dragNumber = menuBarItemDragNumber27
         // Read before the reveal begins, which moves the items under the point.
         let pick = Task { () -> PickedMenuBarItem27? in
-            let fresh = Self.applicationItems27(
-                await MenuBarItemProvider27.items(),
-                concealedPIDs: concealer.concealedPIDs,
-                displayBounds: displayBounds
-            )
-            return Self.applicationItem27(at: point, in: fresh).map { PickedMenuBarItem27(bundleID: $0.bundleID, frame: $0.frame) }
+            let fresh = await MenuBarItemProvider27.items()
+            guard !Self.isSystemItem27(at: point, displayBounds: displayBounds) else {
+                return nil
+            }
+            let items = Self.applicationItems27(fresh, concealedPIDs: concealer.concealedPIDs, displayBounds: displayBounds)
+            return Self.applicationItem27(at: point, in: items).map { PickedMenuBarItem27(bundleID: $0.bundleID, frame: $0.frame) }
         }
         menuBarItemDragPick27 = pick
+        Task { [weak self, weak appState] in
+            let picked = await pick.value
+            guard let self, let appState else {
+                return
+            }
+            guard let picked else {
+                Self.dragLogger.debug("Command-drag from \(String(describing: point), privacy: .public) took no application's item; left alone")
+                return
+            }
+            // The drop may already have been read, or another drag begun.
+            guard isDraggingMenuBarItem, dragNumber == menuBarItemDragNumber27 else {
+                return
+            }
+            Self.dragLogger.debug("Command-drag took \(picked.bundleID, privacy: .public)")
+            showAllSectionsForDrag(appState: appState)
+        }
+    }
+
+    /// Whether the point is on something MenuBarAgent draws itself — a Control Centre item, the
+    /// clock, the overflow button — or on one of Ice's own indicators, from the last read.
+    @available(macOS 27.0, *)
+    private static func isSystemItem27(at point: CGPoint, displayBounds: CGRect?) -> Bool {
+        let frames = MenuBarItemProvider27.systemItemFrames()
+            + [
+                MenuBarItemProvider27.overflowButtonFrame(),
+                CaptureIndicatorPanel27.indicatorFrame(),
+                FocusIndicatorPanel27.indicatorFrame(),
+            ].compactMap { $0 }
+        return frames.contains { frame in
+            frame.width > 0
+                && frame.minX <= point.x && point.x <= frame.maxX
+                && (displayBounds?.intersects(frame) ?? true)
+        }
     }
 
     /// Reads where a Command-dragged item came to rest and moves its application to the section
@@ -662,7 +727,7 @@ extension HIDEventManager {
                 Self.dragLogger.debug("""
                     Drop of \(picked.bundleID, privacy: .public) leaves it \(String(describing: current), privacy: .public) \
                     (found: \(dropped != nil, privacy: .public), hidden revealed: \(hiddenRevealed, privacy: .public), \
-                    taken at \(String(describing: leftMouseDownLocation), privacy: .public))
+                    taken at \(String(describing: leftMouseDownLocation?.coreGraphics), privacy: .public))
                     """)
                 return
             }
