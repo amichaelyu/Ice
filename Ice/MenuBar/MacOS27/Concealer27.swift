@@ -304,7 +304,8 @@ final class Concealer27: ObservableObject {
     /// An update that would apply what was last applied stops short of applying it.
     /// - Parameter force: Applies all the same, for a caller that knows something outside Ice
     ///   changed: the bar was laid out again, or MenuBarAgent's list may have.
-    func update(force: Bool = false) {
+    ///   - reason: Why the caller asked, for the log; the caller's file and line are logged too.
+    func update(force: Bool = false, reason: String? = nil, file: StaticString = #fileID, line: UInt = #line) {
         guard let appState else {
             return
         }
@@ -322,12 +323,23 @@ final class Concealer27: ObservableObject {
         // running and is not drawn when it starts again. An assertion's allow list names running
         // applications only.
         let layout = backend == .native ? savedLayout : SectionLayout27.effectiveLayout(saved: savedLayout, running: running)
+        let liveState = revealState(appState)
+        let state = heldRevealState.map { Self.moreRevealed($0, liveState) } ?? liveState
         let target = ConcealmentPlanner27.concealedSets(
             layout: layout,
-            state: heldRevealState.map { Self.moreRevealed($0, revealState(appState)) } ?? revealState(appState),
+            state: state,
             temporarilyShown: Set(temporarilyShown.keys)
         )
         let concealed = ConcealmentPlanner27.effectivelyConcealed(sets: target)
+        let caller = "\(file):\(line)"
+        let detailed = DetailedLogging.isEnabled
+        logger.log(level: detailed ? .info : .debug, """
+            Update from \(caller, privacy: .public)\(reason.map { " (\($0))" } ?? "", privacy: .public): \
+            reveal \(String(describing: state), privacy: .public) (live \(String(describing: liveState), privacy: .public), \
+            held \(String(describing: self.heldRevealState), privacy: .public)), force \(force, privacy: .public), \
+            temporarily shown \(self.temporarilyShown.keys.sorted().joined(separator: " "), privacy: .public), \
+            concealed \(concealed.sorted().joined(separator: " "), privacy: .public)
+            """)
         isConcealing = !target.isEmpty
         // The devices are only worth asking about while something is hidden: macOS draws its own
         // camera and microphone indicator the rest of the time — and all the time with the native
@@ -346,6 +358,14 @@ final class Concealer27: ObservableObject {
         let applied = Applied(backend: backend, target: target, running: backend == .assessment ? running : nil)
         guard force || applied != lastApplied else {
             return
+        }
+        if detailed {
+            logger.notice("""
+                Concealment change from \(caller, privacy: .public)\(reason.map { " (\($0))" } ?? "", privacy: .public): \
+                reveal \(String(describing: state), privacy: .public), \(backend == .native ? "native" : "assessment", privacy: .public), \
+                force \(force, privacy: .public), concealing \(concealed.count, privacy: .public): \
+                \(concealed.sorted().joined(separator: " "), privacy: .public)
+                """)
         }
         lastApplied = applied
         lastChangeAt = .now
@@ -405,9 +425,9 @@ final class Concealer27: ObservableObject {
         case .writeNow:
             applyNative(concealed: concealed, at: now)
         case .dropped:
-            logger.debug("Native write dropped: the bar already shows what was asked")
+            logger.log(level: DetailedLogging.level, "Native write dropped: the bar already shows what was asked")
         case .deferred(let until):
-            logger.debug("Native write held for \((until - now) * 1000, privacy: .public) ms")
+            logger.log(level: DetailedLogging.level, "Native write held for \((until - now) * 1000, privacy: .public) ms")
             guard nativeTrailingWrite == nil else {
                 return
             }

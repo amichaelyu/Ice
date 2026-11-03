@@ -184,7 +184,7 @@ final class MenuBarSection {
                 }
             }
 
-            updateConcealment27()
+            updateConcealment27(reason: "show \(name.logString) in the Ice Bar")
             return // We're done.
         }
 
@@ -204,7 +204,7 @@ final class MenuBarSection {
         }
 
         startRehideChecks()
-        updateConcealment27()
+        updateConcealment27(reason: "show \(name.logString)")
     }
 
     /// Hides the section.
@@ -226,7 +226,7 @@ final class MenuBarSection {
         }
 
         stopRehideChecks()
-        updateConcealment27()
+        updateConcealment27(reason: "hide \(name.logString)")
     }
 
     /// Toggles the visibility of the section.
@@ -235,9 +235,9 @@ final class MenuBarSection {
     }
 
     /// Lets the macOS 27 concealer follow the new state of the sections.
-    private func updateConcealment27() {
+    private func updateConcealment27(reason: String) {
         if #available(macOS 27.0, *) {
-            appState?.concealer27.update()
+            appState?.concealer27.update(reason: reason)
         }
     }
 

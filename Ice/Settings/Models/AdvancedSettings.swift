@@ -52,6 +52,10 @@ final class AdvancedSettings: ObservableObject {
     /// How Ice hides applications' items on macOS 27.
     @Published var macOS27HidingMethod: MacOS27HidingMethod = .nativeAllowList
 
+    /// Whether Ice writes detailed logs of menu bar drags and concealment changes (see
+    /// ``DetailedLogging``). Off by default.
+    @Published var detailedLogging = false
+
     /// Storage for internal observers.
     private var cancellables = Set<AnyCancellable>()
 
@@ -75,6 +79,7 @@ final class AdvancedSettings: ObservableObject {
         Defaults.ifPresent(key: .showCaptureIndicator, assign: &showCaptureIndicator)
         Defaults.ifPresent(key: .showFocusIndicator, assign: &showFocusIndicator)
         Defaults.ifPresent(key: .tempShowInterval, assign: &tempShowInterval)
+        Defaults.ifPresent(key: .detailedLogging, assign: &detailedLogging)
 
         Defaults.ifPresent(key: .macOS27HidingMethod) { (rawValue: String) in
             if let method = MacOS27HidingMethod(rawValue: rawValue) {
@@ -160,6 +165,13 @@ final class AdvancedSettings: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { interval in
                 Defaults.set(interval, forKey: .tempShowInterval)
+            }
+            .store(in: &c)
+
+        $detailedLogging
+            .receive(on: DispatchQueue.main)
+            .sink { enable in
+                Defaults.set(enable, forKey: .detailedLogging)
             }
             .store(in: &c)
 

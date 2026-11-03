@@ -246,6 +246,10 @@ enum MenuBarItemProvider27 {
         guard agentObserver?.pid != pid else {
             return
         }
+        logger.notice("""
+            MenuBarAgent pid \(agentObserver.map { String($0.pid) } ?? "none", privacy: .public) -> \
+            \(pid.map(String.init) ?? "none", privacy: .public)\(agentObserver != nil ? " (relaunched)" : "", privacy: .public)
+            """)
         if let agentObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(agentObserver.observer), .defaultMode)
             self.agentObserver = nil
@@ -261,7 +265,12 @@ enum MenuBarItemProvider27 {
         AXUIElementSetMessagingTimeout(application, AccessibilityScanSchedule27.normalTimeout)
         let notifications = [kAXCreatedNotification, kAXUIElementDestroyedNotification, kAXMovedNotification, kAXResizedNotification]
         let results = notifications.map { AXObserverAddNotification(observer, application, $0 as CFString, nil) }
-        logger.debug("Observing MenuBarAgent: \(results.map(\.rawValue), privacy: .public)")
+        if results.allSatisfy({ $0 == .success || $0 == .notificationAlreadyRegistered }) {
+            logger.debug("Observing MenuBarAgent: \(results.map(\.rawValue), privacy: .public)")
+        } else {
+            // -25204 (cannot complete) is MenuBarAgent not answering: busy, looping or dying.
+            logger.notice("Observing MenuBarAgent \(pid, privacy: .public) failed: \(results.map(\.rawValue), privacy: .public)")
+        }
         // Without Accessibility access nothing registers, so it is tried again next time.
         guard results.contains(where: { $0 == .success || $0 == .notificationAlreadyRegistered }) else {
             return
@@ -281,7 +290,12 @@ enum MenuBarItemProvider27 {
         logger.debug("Item scan: started")
         defer {
             let milliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
-            logger.debug("Item scan: took \(milliseconds, privacy: .public) ms")
+            if milliseconds > 300, DetailedLogging.isEnabled {
+                // Slow reads are what a busy or looping MenuBarAgent looks like from here.
+                logger.notice("Item scan: slow, took \(milliseconds, privacy: .public) ms")
+            } else {
+                logger.debug("Item scan: took \(milliseconds, privacy: .public) ms")
+            }
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         var chevronFrame: CGRect?

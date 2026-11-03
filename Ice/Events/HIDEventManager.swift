@@ -511,6 +511,12 @@ extension HIDEventManager {
         guard isDraggingMenuBarItem else {
             return
         }
+        if DetailedLogging.isEnabled {
+            Self.dragLogger.notice("""
+                Drag #\(self.menuBarItemDragNumber27, privacy: .public) released at \
+                \(Self.describe(MouseHelpers.locationCoreGraphics), privacy: .public)
+                """)
+        }
         isDraggingMenuBarItem = false
         if #available(macOS 27.0, *), let appState {
             resolveMenuBarItemDrop27(appState: appState)
@@ -522,6 +528,7 @@ extension HIDEventManager {
         guard isDraggingMenuBarItem else {
             return
         }
+        Self.dragLogger.notice("Drag #\(self.menuBarItemDragNumber27, privacy: .public) abandoned: a press came before its release")
         isDraggingMenuBarItem = false
         menuBarItemDragPick27 = nil
         menuBarItemDragNumber27 += 1
@@ -566,7 +573,7 @@ extension HIDEventManager {
         if #available(macOS 27.0, *) {
             // On macOS 27 the sections are drawn by the concealer, not by Ice's dividers,
             // and setting the control items' state directly does not reach it.
-            appState.concealer27.update()
+            appState.concealer27.update(reason: "reveal for a Command-drag")
         }
     }
 
@@ -609,14 +616,36 @@ extension HIDEventManager {
         let displayBounds = Self.displayBounds27(containing: point)
         menuBarItemDragNumber27 += 1
         let dragNumber = menuBarItemDragNumber27
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        if DetailedLogging.isEnabled {
+            Self.dragLogger.notice("""
+                Drag #\(dragNumber, privacy: .public) began: pressed at \(Self.describe(point), privacy: .public), \
+                display \(Self.describe(displayBounds), privacy: .public), reveal \
+                \(String(describing: concealer.currentRevealState), privacy: .public), \
+                MenuBarAgent pid \(Self.menuBarAgentPID27(), privacy: .public)
+                """)
+        }
         // Read before the reveal begins, which moves the items under the point.
         let pick = Task { () -> PickedMenuBarItem27? in
             let fresh = await MenuBarItemProvider27.items()
-            guard !Self.isSystemItem27(at: point, displayBounds: displayBounds) else {
+            let systemHit = Self.systemItemFrame27(at: point, displayBounds: displayBounds)
+            let items = Self.applicationItems27(fresh, concealedPIDs: concealer.concealedPIDs, displayBounds: displayBounds)
+            let hit = Self.applicationItem27(at: point, in: items)
+            if DetailedLogging.isEnabled {
+                let readMS = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                Self.dragLogger.notice("""
+                    Drag #\(dragNumber, privacy: .public) pick after \(readMS, privacy: .public) ms read: \
+                    \(fresh.count, privacy: .public) items read; system item under the point: \
+                    \(Self.describe(systemHit), privacy: .public); application items: \
+                    \(Self.describe(items), privacy: .public); application item under the point: \
+                    \(hit.map { "\($0.bundleID) \(Self.describe($0.frame))" } ?? "none", privacy: .public); \
+                    system frames: \(Self.describe(MenuBarItemProvider27.systemItemFrames()), privacy: .public)
+                    """)
+            }
+            guard systemHit == nil else {
                 return nil
             }
-            let items = Self.applicationItems27(fresh, concealedPIDs: concealer.concealedPIDs, displayBounds: displayBounds)
-            return Self.applicationItem27(at: point, in: items).map { PickedMenuBarItem27(bundleID: $0.bundleID, frame: $0.frame) }
+            return hit.map { PickedMenuBarItem27(bundleID: $0.bundleID, frame: $0.frame) }
         }
         menuBarItemDragPick27 = pick
         Task { [weak self, weak appState] in
@@ -625,14 +654,23 @@ extension HIDEventManager {
                 return
             }
             guard let picked else {
-                Self.dragLogger.debug("Command-drag from \(String(describing: point), privacy: .public) took no application's item; left alone")
+                Self.dragLogger.log(level: DetailedLogging.level, "Drag #\(dragNumber, privacy: .public) took no application's item; left alone")
                 return
             }
             // The drop may already have been read, or another drag begun.
             guard isDraggingMenuBarItem, dragNumber == menuBarItemDragNumber27 else {
+                Self.dragLogger.log(level: DetailedLogging.level, """
+                    Drag #\(dragNumber, privacy: .public) took \(picked.bundleID, privacy: .public), but it had ended \
+                    (dragging: \(self.isDraggingMenuBarItem, privacy: .public), current drag \
+                    #\(self.menuBarItemDragNumber27, privacy: .public)); nothing revealed
+                    """)
                 return
             }
-            Self.dragLogger.debug("Command-drag took \(picked.bundleID, privacy: .public)")
+            Self.dragLogger.log(level: DetailedLogging.level, """
+                Drag #\(dragNumber, privacy: .public) took \(picked.bundleID, privacy: .public) at \
+                \(Self.describe(picked.frame), privacy: .public); revealing every section: \
+                \(appState.settings.advanced.showAllSectionsOnUserDrag, privacy: .public)
+                """)
             showAllSectionsForDrag(appState: appState)
         }
     }
@@ -640,18 +678,47 @@ extension HIDEventManager {
     /// Whether the point is on something MenuBarAgent draws itself — a Control Centre item, the
     /// clock, the overflow button — or on one of Ice's own indicators, from the last read.
     @available(macOS 27.0, *)
-    private static func isSystemItem27(at point: CGPoint, displayBounds: CGRect?) -> Bool {
+    private static func systemItemFrame27(at point: CGPoint, displayBounds: CGRect?) -> CGRect? {
         let frames = MenuBarItemProvider27.systemItemFrames()
             + [
                 MenuBarItemProvider27.overflowButtonFrame(),
                 CaptureIndicatorPanel27.indicatorFrame(),
                 FocusIndicatorPanel27.indicatorFrame(),
             ].compactMap { $0 }
-        return frames.contains { frame in
+        return frames.first { frame in
             frame.width > 0
                 && frame.minX <= point.x && point.x <= frame.maxX
                 && (displayBounds?.intersects(frame) ?? true)
         }
+    }
+
+    /// MenuBarAgent's process, to tell from the logs when it was relaunched mid-drag.
+    private static func menuBarAgentPID27() -> pid_t {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent").first?.processIdentifier ?? 0
+    }
+
+    // MARK: Drag Log Formatting
+
+    private static func describe(_ point: CGPoint?) -> String {
+        guard let point else {
+            return "nil"
+        }
+        return String(format: "(%.1f, %.1f)", point.x, point.y)
+    }
+
+    private static func describe(_ rect: CGRect?) -> String {
+        guard let rect else {
+            return "nil"
+        }
+        return String(format: "[x %.1f–%.1f, y %.1f, w %.1f h %.1f]", rect.minX, rect.maxX, rect.minY, rect.width, rect.height)
+    }
+
+    private static func describe(_ rects: [CGRect]) -> String {
+        "[" + rects.map { describe($0) }.joined(separator: ", ") + "]"
+    }
+
+    private static func describe(_ items: [(bundleID: String, frame: CGRect)]) -> String {
+        "[" + items.map { "\($0.bundleID) \(describe($0.frame))" }.joined(separator: ", ") + "]"
     }
 
     /// Reads where a Command-dragged item came to rest and moves its application to the section
@@ -717,6 +784,18 @@ extension HIDEventManager {
             }
             let current = layout[picked.bundleID] ?? .visible
             let dropped = DropSection27.nearest(to: dropPoint, in: ownFrames)
+            if DetailedLogging.isEnabled {
+                Self.dragLogger.notice("""
+                    Drop of \(picked.bundleID, privacy: .public): released at \(Self.describe(dropPoint), privacy: .public), \
+                    picked at \(Self.describe(picked.frame), privacy: .public), its frames now \
+                    \(Self.describe(ownFrames), privacy: .public), nearest \(Self.describe(dropped), privacy: .public); \
+                    runs visible \(Self.describe(runs.visible), privacy: .public), hidden \
+                    \(Self.describe(runs.hidden), privacy: .public), always-hidden \
+                    \(Self.describe(runs.alwaysHidden), privacy: .public); current \
+                    \(String(describing: current), privacy: .public), hidden revealed \(hiddenRevealed, privacy: .public), \
+                    MenuBarAgent pid \(Self.menuBarAgentPID27(), privacy: .public)
+                    """)
+            }
             guard let section = DropSection27.section(
                 dropped: dropped,
                 picked: picked.frame,

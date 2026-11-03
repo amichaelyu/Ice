@@ -52,7 +52,25 @@ struct AdvancedSettingsPane: View {
             IceSection("Permissions") {
                 allPermissions
             }
+            IceSection("Troubleshooting") {
+                detailedLogging
+            }
         }
+    }
+
+    @ViewBuilder
+    private var detailedLogging: some View {
+        Toggle("Detailed logging", isOn: $settings.detailedLogging)
+            .annotation {
+                Text(
+                    """
+                    Log every ⌘ Command-drag on the menu bar and every change to what is \
+                    hidden, with what caused it. Leave this off unless you are tracking \
+                    down a problem.
+                    """
+                )
+                .padding(.trailing, 75)
+            }
     }
 
     @ViewBuilder
