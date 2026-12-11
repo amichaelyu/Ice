@@ -301,6 +301,30 @@ final class NotchHidingManager: ObservableObject {
         setPath(url.path, for: id, forKey: .notchOriginalWallpapers)
     }
 
+    /// Gives a screen with no recorded original the original of the screen that the
+    /// given generated wallpaper was made for.
+    ///
+    /// `setDesktopImageURL` also writes the store's system default, so a monitor
+    /// connected for the first time starts out showing another screen's generated
+    /// image. Without an original of its own, it was rendered as a solid black image.
+    private func inheritOriginal(from generated: URL, for screen: NSScreen) {
+        guard original(for: screen) == nil else {
+            return
+        }
+        let path = Self.canonicalPath(generated)
+        let originals = paths(forKey: .notchOriginalWallpapers)
+        guard
+            let source = paths(forKey: .notchGeneratedWallpapers).first(where: { id, generatedPath in
+                originals[id] != nil && Self.canonicalPath(URL(fileURLWithPath: generatedPath)) == path
+            }),
+            let original = originals[source.key]
+        else {
+            return
+        }
+        logger.info("Screen \(Self.screenID(screen), privacy: .public) inherits the original of screen \(source.key, privacy: .public)")
+        setPath(original, for: Self.screenID(screen), forKey: .notchOriginalWallpapers)
+    }
+
     /// Returns the user's original wallpaper for the given screen.
     ///
     /// If Ice has not recorded one under the screen's UUID, falls back to the one
@@ -384,6 +408,7 @@ final class NotchHidingManager: ObservableObject {
                 continue
             }
             if isGenerated(current) {
+                inheritOriginal(from: current, for: screen)
                 if !isEnabled || !isTarget(screen) {
                     // A generated image is showing, and should no longer be.
                     changed = restore(screen) || changed
@@ -409,8 +434,12 @@ final class NotchHidingManager: ObservableObject {
     func applyAll() {
         for screen in NSScreen.screens {
             if isEnabled && isTarget(screen) {
-                if let current = NSWorkspace.shared.desktopImageURL(for: screen), !isGenerated(current) {
-                    recordOriginal(current, for: screen)
+                if let current = NSWorkspace.shared.desktopImageURL(for: screen) {
+                    if isGenerated(current) {
+                        inheritOriginal(from: current, for: screen)
+                    } else {
+                        recordOriginal(current, for: screen)
+                    }
                 }
                 apply(to: screen)
             } else {
