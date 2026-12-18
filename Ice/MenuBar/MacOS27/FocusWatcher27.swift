@@ -44,8 +44,17 @@ final class FocusWatcher27: ObservableObject {
     private var fileSource: DispatchSourceFileSystemObject?
     private var pendingRead: DispatchWorkItem?
 
-    /// How often the database is read regardless, while Ice is hiding something.
+    /// How often the timer fires while Ice is hiding something. Each tick republishes ``mode``,
+    /// which is what places the indicator again.
     private static let interval: TimeInterval = 5
+
+    /// How many ticks go by without reading the database while the sources are watching it: they
+    /// already read it on every change, so the timer reads it only now and then, in case one was
+    /// missed.
+    private static let ticksPerRead = 6
+
+    /// The ticks since the database was last read.
+    private var ticksSinceRead = 0
 
     /// How long to wait after a change before reading, so a burst of writes costs one reading
     /// and a file being replaced is read once it is whole.
@@ -71,7 +80,7 @@ final class FocusWatcher27: ObservableObject {
         }
         let timer = Timer(timeInterval: Self.interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.read()
+                self?.tick()
             }
         }
         // The common run loop mode, or the reading stops while a menu is open.
@@ -159,7 +168,25 @@ final class FocusWatcher27: ObservableObject {
         return true
     }
 
+    /// Republishes what was last read, reading again only when the sources are not watching or
+    /// it has been a while.
+    private func tick() {
+        ticksSinceRead += 1
+        guard
+            hasAccess == true,
+            directorySource != nil,
+            fileSource != nil,
+            ticksSinceRead < Self.ticksPerRead
+        else {
+            read()
+            return
+        }
+        let current = mode
+        mode = current
+    }
+
     private func read() {
+        ticksSinceRead = 0
         let assertions: Data
         switch Self.readAssertions() {
         case .contents(let data):

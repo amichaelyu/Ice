@@ -31,6 +31,27 @@ final class CaptureIndicatorPanel27: NSPanel {
     /// Whether the items were read for this placement, rather than remembered from before.
     private var hasFreshItems = false
 
+    /// Whether the bar may have moved since the items were last read for a placement: MenuBarAgent
+    /// reported a change, the indicator was off the bar, or a lift or temporary show began or
+    /// ended. Every reading of the watcher used to read every application's items, every two
+    /// seconds for as long as a call lasted; a reading that finds the bar unchanged now places
+    /// the indicator from the last read.
+    private var itemsMayHaveMoved = true
+
+    /// When the items were last read for a placement, so that a change MenuBarAgent never
+    /// reported is still caught within ``itemReadFallback``.
+    private var lastItemRead: ContinuousClock.Instant?
+
+    /// How many reads for a placement are under way. A placement asked for meanwhile reads too,
+    /// rather than going by the frames the read is about to replace.
+    private var itemReadsInFlight = 0
+
+    /// What the indicator last drew, so a reading that changes nothing redraws nothing.
+    private var shownKind: CaptureIndicator27.Kind?
+
+    /// The longest a placement goes by remembered frames.
+    private static let itemReadFallback = Duration.seconds(30)
+
     /// Counts the placements asked for, so one overtaken by a later one is dropped.
     private var placementGeneration = 0
 
@@ -99,6 +120,15 @@ final class CaptureIndicatorPanel27: NSPanel {
                 }
             }
             .store(in: &cancellables)
+        // MenuBarAgent draws every item, so a change it reports is the bar moving.
+        MenuBarItemProvider27.menuBarAgentChanges
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.itemsMayHaveMoved = true
+                }
+            }
+            .store(in: &cancellables)
         // An item shown for a moment appears where the indicator stands, and a lift reflows the
         // bar under it, so the indicator leaves at once rather than on the watcher's next
         // reading, and comes back as soon as either is over.
@@ -108,10 +138,18 @@ final class CaptureIndicatorPanel27: NSPanel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak watcher] _ in
                 MainActor.assumeIsolated {
+                    self?.itemsMayHaveMoved = true
                     self?.update(kind: watcher?.kind)
                 }
             }
             .store(in: &cancellables)
+    }
+
+    /// Whether a placement has to read the items first.
+    private var needsItemRead: Bool {
+        itemsMayHaveMoved
+            || itemReadsInFlight > 0
+            || lastItemRead.map { ContinuousClock.now - $0 > Self.itemReadFallback } ?? true
     }
 
     /// Shows, moves or hides the indicator.
@@ -135,6 +173,7 @@ final class CaptureIndicatorPanel27: NSPanel {
                 orderOut(nil)
             }
             setIndicatorFrame(nil)
+            itemsMayHaveMoved = true
             return
         }
         if let remaining = appState.concealer27.timeUntilSettled() {
@@ -146,17 +185,24 @@ final class CaptureIndicatorPanel27: NSPanel {
             }
             return
         }
-        if !hasFreshItems {
+        if !hasFreshItems, needsItemRead {
             // Where the items begin is remembered from the last read of the bar, and the read
             // that followed an item being shown and hidden again has not necessarily happened
             // yet. Coming back on that answer put the indicator where the bar used to begin,
             // further left, and it stepped into place a moment later. Ask for the items first and
             // appear in the right spot.
+            itemsMayHaveMoved = false
+            itemReadsInFlight += 1
             placementGeneration += 1
             let generation = placementGeneration
             Task { [weak self] in
                 _ = await MenuBarItemProvider27.items()
-                guard let self, generation == placementGeneration else {
+                guard let self else {
+                    return
+                }
+                itemReadsInFlight -= 1
+                lastItemRead = .now
+                guard generation == placementGeneration else {
                     return
                 }
                 hasFreshItems = true
@@ -177,6 +223,11 @@ final class CaptureIndicatorPanel27: NSPanel {
             width: Self.width,
             gap: Self.gap
         )
+        if hostingView != nil, shownKind == kind, isVisible, self.frame == frame {
+            setIndicatorFrame(frame)
+            return
+        }
+        shownKind = kind
         let view = CaptureIndicatorView(kind: kind) { [weak self] in
             self?.openCaptureControls()
         }
@@ -241,6 +292,7 @@ final class CaptureIndicatorPanel27: NSPanel {
     /// Takes the indicator off the bar for a lift, dropping any placement still on its way.
     private func withdrawForLift() {
         isLifting = true
+        itemsMayHaveMoved = true
         placementGeneration += 1
         if isVisible {
             orderOut(nil)

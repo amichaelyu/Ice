@@ -35,6 +35,24 @@ final class FocusIndicatorPanel27: NSPanel {
     /// Whether the items were read for this placement, rather than remembered from before.
     private var hasFreshItems = false
 
+    /// Whether the bar may have moved since the items were last read for a placement (see
+    /// `CaptureIndicatorPanel27`). Every reading of the watcher used to read every application's
+    /// items, every five seconds for as long as a Focus was on.
+    private var itemsMayHaveMoved = true
+
+    /// When the items were last read for a placement.
+    private var lastItemRead: ContinuousClock.Instant?
+
+    /// How many reads for a placement are under way.
+    private var itemReadsInFlight = 0
+
+    /// What the indicator last drew, so a reading that changes nothing redraws nothing.
+    private var shownMode: FocusIndicator27.Mode?
+    private var shownAppearance: NSAppearance.Name?
+
+    /// The longest a placement goes by remembered frames.
+    private static let itemReadFallback = Duration.seconds(30)
+
     /// Counts the placements asked for, so one overtaken by a later one is dropped.
     private var placementGeneration = 0
 
@@ -105,15 +123,28 @@ final class FocusIndicatorPanel27: NSPanel {
         // An item shown for a moment appears where the indicators stand, and a lift reflows the
         // bar under them, so this one leaves at once rather than on the watcher's next reading,
         // and comes back as soon as either is over.
+        // The capture indicator's frame is known without reading the items; the bar is not.
         concealer.$isShowingTemporarily
             .combineLatest(concealer.$isSuspended)
             .removeDuplicates { $0 == $1 }
-            .map { _ in () }
-            .merge(with: captureIndicator.frameChanges.map { _ in () })
+            .map { _ in true }
+            .merge(with: captureIndicator.frameChanges.map { _ in false })
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] barMayHaveMoved in
+                MainActor.assumeIsolated {
+                    if barMayHaveMoved {
+                        self?.itemsMayHaveMoved = true
+                    }
+                    self?.update(mode: self?.watcher?.mode)
+                }
+            }
+            .store(in: &cancellables)
+        // MenuBarAgent draws every item, so a change it reports is the bar moving.
+        MenuBarItemProvider27.menuBarAgentChanges
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.update(mode: self?.watcher?.mode)
+                    self?.itemsMayHaveMoved = true
                 }
             }
             .store(in: &cancellables)
@@ -130,6 +161,13 @@ final class FocusIndicatorPanel27: NSPanel {
                 }
             }
             .store(in: &cancellables)
+    }
+
+    /// Whether a placement has to read the items first.
+    private var needsItemRead: Bool {
+        itemsMayHaveMoved
+            || itemReadsInFlight > 0
+            || lastItemRead.map { ContinuousClock.now - $0 > Self.itemReadFallback } ?? true
     }
 
     /// The appearance the menu bar draws its items in.
@@ -164,6 +202,7 @@ final class FocusIndicatorPanel27: NSPanel {
                 orderOut(nil)
             }
             Self.setIndicatorFrame(nil)
+            itemsMayHaveMoved = true
             return
         }
         if let remaining = appState.concealer27.timeUntilSettled() {
@@ -174,15 +213,22 @@ final class FocusIndicatorPanel27: NSPanel {
             }
             return
         }
-        if !hasFreshItems {
+        if !hasFreshItems, needsItemRead {
             // Where the items begin is remembered from the last read of the bar, which may be
             // from before the bar last moved. Ask for the items first, as the capture indicator
             // does, and appear in the right spot.
+            itemsMayHaveMoved = false
+            itemReadsInFlight += 1
             placementGeneration += 1
             let generation = placementGeneration
             Task { [weak self] in
                 _ = await MenuBarItemProvider27.items()
-                guard let self, generation == placementGeneration else {
+                guard let self else {
+                    return
+                }
+                itemReadsInFlight -= 1
+                lastItemRead = .now
+                guard generation == placementGeneration else {
                     return
                 }
                 hasFreshItems = true
@@ -204,7 +250,14 @@ final class FocusIndicatorPanel27: NSPanel {
             width: Self.width,
             gap: Self.gap
         )
-        appearance = Self.menuBarAppearance()
+        let appearance = Self.menuBarAppearance()
+        if hostingView != nil, shownMode == mode, shownAppearance == appearance?.name, isVisible, self.frame == frame {
+            Self.setIndicatorFrame(frame)
+            return
+        }
+        shownMode = mode
+        shownAppearance = appearance?.name
+        self.appearance = appearance
         let view = FocusIndicatorView(mode: mode) { [weak self] in
             self?.openFocusMenu()
         }
@@ -270,6 +323,7 @@ final class FocusIndicatorPanel27: NSPanel {
     /// Takes the indicator off the bar for a lift, dropping any placement still on its way.
     private func withdrawForLift() {
         isLifting = true
+        itemsMayHaveMoved = true
         placementGeneration += 1
         if isVisible {
             orderOut(nil)
