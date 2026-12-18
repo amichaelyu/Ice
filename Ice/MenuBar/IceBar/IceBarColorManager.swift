@@ -88,19 +88,21 @@ final class IceBarColorManager: ObservableObject {
             )
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak iceBarPanel] in
+                // Only while the Ice Bar is shown: this listed every window and photographed the
+                // menu bar every five seconds for as long as Ice ran. Showing the Ice Bar takes a
+                // fresh photograph anyway (see `updateAllProperties`).
                 guard
                     let self,
                     let iceBarPanel,
+                    iceBarPanel.isVisible,
                     let screen = iceBarPanel.screen,
                     screen == .main
                 else {
                     return
                 }
                 updateWindowImage(for: screen)
-                if iceBarPanel.isVisible {
-                    withAnimation {
-                        self.updateColorInfo(with: iceBarPanel.frame, screen: screen)
-                    }
+                withAnimation {
+                    self.updateColorInfo(with: iceBarPanel.frame, screen: screen)
                 }
             }
             .store(in: &c)
