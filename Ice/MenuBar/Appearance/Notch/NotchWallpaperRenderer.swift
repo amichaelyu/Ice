@@ -5,6 +5,7 @@
 
 import AppKit
 import CryptoKit
+import ImageIO
 
 /// Renders a copy of a wallpaper with a solid black strip across the menu bar area,
 /// so the notch disappears into it.
@@ -14,7 +15,9 @@ enum NotchWallpaperRenderer {
     ///
     /// Equal requests render the same image, so the file name is derived from the
     /// request. A file that already exists is the image the request would render.
-    struct Request {
+    ///
+    /// Made on the main thread, from the screen, and rendered off it.
+    struct Request: @unchecked Sendable {
         /// The user's original wallpaper, or `nil` for a solid color.
         let original: URL?
 
@@ -31,7 +34,7 @@ enum NotchWallpaperRenderer {
         let cornerRadius: CGFloat
 
         /// The color used when the original is not a readable image.
-        let fillColor: NSColor
+        let fillColor: CGColor
 
         /// The name of the file that the request renders to.
         let fileName: String
@@ -69,7 +72,7 @@ enum NotchWallpaperRenderer {
             self.height = height
             self.barHeight = barHeight
             self.cornerRadius = cornerRadius
-            self.fillColor = fillColor
+            self.fillColor = fillColor.cgColor
             self.fileName = "notch-\(hex).png"
         }
     }
@@ -94,11 +97,16 @@ enum NotchWallpaperRenderer {
         return NSStatusBar.system.thickness + 2
     }
 
-    /// Loads the image at the given URL as a static image.
+    /// Loads the image at the given URL as a static image, no larger than it needs to be to
+    /// cover a canvas of the given size.
     ///
     /// Folders use their first image, and multi-frame images (such as dynamic
     /// HEIC wallpapers) are flattened to their first frame.
-    static func loadImage(_ url: URL?) -> NSImage? {
+    ///
+    /// A wallpaper larger than the screen is decoded at the size it is drawn at: dynamic
+    /// wallpapers run to 6K square, which decoded whole is about 140 MB of pixels for a canvas a
+    /// fraction of that. Anything Image I/O cannot downscale is loaded whole, as it always was.
+    nonisolated static func loadImage(_ url: URL?, covering size: CGSize) -> CGImage? {
         guard var url else {
             return nil
         }
@@ -114,22 +122,61 @@ enum NotchWallpaperRenderer {
             }
             url = first
         }
+        if let image = downscaledImage(at: url, covering: size) {
+            return image
+        }
         guard let image = NSImage(contentsOf: url), image.isValid else {
             return nil
         }
         if image.representations.count > 1, let rep = image.representations.first {
             let single = NSImage(size: NSSize(width: rep.pixelsWide, height: rep.pixelsHigh))
             single.addRepresentation(rep)
-            return single
+            return single.cgImage(forProposedRect: nil, context: nil, hints: nil)
         }
-        return image
+        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
+    /// The first frame of the image at the given URL, decoded at the size that covers the
+    /// canvas, or `nil` if it is no larger than that or Image I/O cannot read it.
+    private nonisolated static func downscaledImage(at url: URL, covering size: CGSize) -> CGImage? {
+        guard
+            let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+            CGImageSourceGetCount(source) > 0,
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+            let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+            let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+            width > 0,
+            height > 0
+        else {
+            return nil
+        }
+        // Either side of the image may end up along either side of the canvas once its
+        // orientation is applied, so the larger scale of the two is the safe one.
+        let fill = max(
+            max(size.width / width, size.height / height),
+            max(size.width / height, size.height / width)
+        )
+        guard fill < 1 else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int((max(width, height) * fill).rounded(.up)),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     /// Renders the wallpaper for the given request and returns it as PNG data.
     ///
     /// The canvas starts black, and the original is drawn aspect-filled inside a clip
-    /// that leaves the menu bar strip (and, optionally, the top corners) black.
-    static func render(_ request: Request) -> Data? {
+    /// that leaves the menu bar strip (and, optionally, the top corners) black. It is opaque
+    /// throughout, so it carries no alpha channel.
+    ///
+    /// Takes long enough to stall the main thread (a full-size decode and PNG encode), so it
+    /// is called off it.
+    nonisolated static func render(_ request: Request) -> Data? {
         guard
             let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
             let context = CGContext(
@@ -139,7 +186,7 @@ enum NotchWallpaperRenderer {
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
                 space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
             )
         else {
             return nil
@@ -160,10 +207,7 @@ enum NotchWallpaperRenderer {
             context.clip(to: wallpaperArea)
         }
 
-        if
-            let image = loadImage(request.original),
-            let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        {
+        if let cgImage = loadImage(request.original, covering: canvas.size) {
             // Aspect-fill, centered, cropped.
             let imageWidth = CGFloat(cgImage.width)
             let imageHeight = CGFloat(cgImage.height)
@@ -179,19 +223,27 @@ enum NotchWallpaperRenderer {
             context.draw(cgImage, in: rect)
         } else {
             // Solid color wallpaper (or unreadable image): use the desktop fill color.
-            context.setFillColor(request.fillColor.cgColor)
+            context.setFillColor(request.fillColor)
             context.fill(canvas)
         }
         context.restoreGState()
 
-        guard let output = context.makeImage() else {
+        guard
+            let output = context.makeImage(),
+            let data = CFDataCreateMutable(nil, 0),
+            let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil)
+        else {
             return nil
         }
-        return NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
+        CGImageDestinationAddImage(destination, output, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return data as Data
     }
 
     /// Returns a path covering the given rectangle with its top corners rounded.
-    private static func roundedTopPath(in rect: CGRect, radius: CGFloat) -> CGPath {
+    private nonisolated static func roundedTopPath(in rect: CGRect, radius: CGFloat) -> CGPath {
         let radius = min(radius, rect.width / 2, rect.height)
         let path = CGMutablePath()
         path.move(to: CGPoint(x: rect.minX, y: rect.minY))

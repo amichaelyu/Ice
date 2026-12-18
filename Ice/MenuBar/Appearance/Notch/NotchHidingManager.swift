@@ -81,6 +81,35 @@ final class NotchHidingManager: ObservableObject {
     /// Logger for the notch hiding manager.
     private let logger = Logger(category: "NotchHidingManager")
 
+    /// The generated wallpapers being rendered, by file name, with the screens waiting for each.
+    ///
+    /// Rendering reads the whole original and encodes a screen-sized image, which takes long
+    /// enough to stall the main thread, so it runs in the background and the screens are given
+    /// the file once it exists. A poll that comes round meanwhile joins the wait rather than
+    /// rendering the same file again.
+    private var pendingRenders = [String: Set<String>]()
+
+    /// Sources that watch the wallpaper store, alive only while the notch is hidden.
+    ///
+    /// macOS rewrites the store whenever a wallpaper is picked, so a change to it is the cue to
+    /// look, and the timer is left as a slower fallback. The file source is opened again after
+    /// each change: once the file is replaced, the old source watches a file nobody writes to.
+    private var storeDirectorySource: DispatchSourceFileSystemObject?
+    private var storeFileSource: DispatchSourceFileSystemObject?
+    private var pendingStorePoll: DispatchWorkItem?
+
+    /// The canonical paths of the directories that generated wallpapers live in, each with a
+    /// trailing slash. Worked out once: resolving them took several file system calls on every
+    /// poll.
+    private lazy var canonicalOutputDirectoryPrefixes = [outputDirectory, legacyOutputDirectory].map {
+        Self.canonicalPath($0) + "/"
+    }
+
+    /// How often the wallpapers are checked while the wallpaper store is watched, and while it
+    /// cannot be: then the timer is all there is.
+    private static let watchedPollInterval: TimeInterval = 10
+    private static let unwatchedPollInterval: TimeInterval = 2
+
     /// The notch settings.
     private var settings: NotchSettings? {
         appState?.settings.notch
@@ -152,8 +181,11 @@ final class NotchHidingManager: ObservableObject {
 
         var c = Set<AnyCancellable>()
 
-        // Cheap periodic check for a wallpaper the user picked.
-        Timer.publish(every: 2, tolerance: 0.5, on: .main, in: .common)
+        // A wallpaper the user picked is noticed through the wallpaper store when it can be
+        // watched, and by this check otherwise, or if a change slipped past the store.
+        let isWatchingStore = startWatchingStore()
+        let interval = isWatchingStore ? Self.watchedPollInterval : Self.unwatchedPollInterval
+        Timer.publish(every: interval, tolerance: interval / 4, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.poll()
@@ -202,6 +234,7 @@ final class NotchHidingManager: ObservableObject {
     /// Stops the poll timer and system observers.
     private func stop() {
         activeCancellables.removeAll()
+        stopWatchingStore()
         isReconfiguringScreens = false
         logger.info("Stopped hiding the notch")
     }
@@ -353,10 +386,8 @@ final class NotchHidingManager: ObservableObject {
             return false
         }
         let path = Self.canonicalPath(url)
-        for directory in [outputDirectory, legacyOutputDirectory] {
-            if path.hasPrefix(Self.canonicalPath(directory) + "/") {
-                return true
-            }
+        if canonicalOutputDirectoryPrefixes.contains(where: path.hasPrefix) {
+            return true
         }
         return paths(forKey: .notchGeneratedWallpapers).values.contains(url.standardizedFileURL.path)
     }
@@ -457,10 +488,13 @@ final class NotchHidingManager: ObservableObject {
         removeUnusedWallpapers()
     }
 
-    /// Sets the generated wallpaper for the given screen, rendering it only if no
-    /// file for it exists yet.
+    /// Sets the generated wallpaper for the given screen, rendering it first if no file
+    /// for it exists yet.
     ///
-    /// - Returns: Whether the screen's wallpaper changed.
+    /// A file that has to be rendered is rendered in the background, and set once it is
+    /// written (see ``pendingRenders``).
+    ///
+    /// - Returns: Whether the screen's wallpaper changed now.
     @discardableResult
     private func apply(to screen: NSScreen) -> Bool {
         let id = Self.screenID(screen)
@@ -470,18 +504,13 @@ final class NotchHidingManager: ObservableObject {
         }
         let url = url(for: request)
         let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: url.path) else {
+            render(request, to: url, for: id)
+            return false
+        }
+        // Mark it as recently used, so it is among the last to be deleted.
+        try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         do {
-            if fileManager.fileExists(atPath: url.path) {
-                // Mark it as recently used, so it is among the last to be deleted.
-                try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-            } else {
-                guard let png = NotchWallpaperRenderer.render(request) else {
-                    logger.error("Failed to render wallpaper for screen \(id, privacy: .public)")
-                    return false
-                }
-                try fileManager.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
-                try png.write(to: url, options: .atomic)
-            }
             // Record before setting, so a poll treats it as generated and up to date.
             setPath(url.path, for: id, forKey: .notchGeneratedWallpapers)
             if NSWorkspace.shared.desktopImageURL(for: screen).map(Self.canonicalPath) == Self.canonicalPath(url) {
@@ -493,6 +522,123 @@ final class NotchHidingManager: ObservableObject {
             logger.error("Failed to set wallpaper for screen \(id, privacy: .public): \(error)")
             return false
         }
+    }
+
+    /// Renders the given wallpaper in the background, and applies it to the screen once it is
+    /// written, along with any other screen that came to wait for the same file.
+    private func render(_ request: NotchWallpaperRenderer.Request, to url: URL, for screenID: String) {
+        let fileName = request.fileName
+        if pendingRenders[fileName] != nil {
+            pendingRenders[fileName]?.insert(screenID)
+            return
+        }
+        pendingRenders[fileName] = [screenID]
+        let directory = outputDirectory
+        let logger = logger
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var written = false
+            if let png = NotchWallpaperRenderer.render(request) {
+                do {
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    try png.write(to: url, options: .atomic)
+                    written = true
+                } catch {
+                    logger.error("Failed to write wallpaper \(fileName, privacy: .public): \(error)")
+                }
+            } else {
+                logger.error("Failed to render wallpaper \(fileName, privacy: .public) for screen \(screenID, privacy: .public)")
+            }
+            await self?.finishRender(fileName: fileName, written: written)
+        }
+    }
+
+    /// Gives the screens that waited for a rendered file their wallpaper, if the notch is
+    /// still to be hidden on them.
+    private func finishRender(fileName: String, written: Bool) {
+        let waiting = pendingRenders.removeValue(forKey: fileName) ?? []
+        guard written, isRunning, isEnabled, !isReconfiguringScreens else {
+            // A poll or the end of the reconfiguration applies whatever is still missing.
+            return
+        }
+        var changed = false
+        for screen in NSScreen.screens where waiting.contains(Self.screenID(screen)) && isTarget(screen) {
+            changed = apply(to: screen) || changed
+        }
+        if changed {
+            removeUnusedWallpapers()
+        }
+    }
+
+    // MARK: Watching the Wallpaper Store
+
+    /// Starts watching the wallpaper store.
+    ///
+    /// - Returns: Whether it is watched.
+    private func startWatchingStore() -> Bool {
+        if storeDirectorySource == nil {
+            storeDirectorySource = Self.source(for: Self.wallpaperStoreURL.deletingLastPathComponent(), events: .write) { [weak self] in
+                self?.storeChanged()
+            }
+        }
+        if storeFileSource == nil {
+            storeFileSource = Self.source(for: Self.wallpaperStoreURL, events: [.write, .extend, .delete, .rename]) { [weak self] in
+                self?.storeChanged()
+            }
+        }
+        return storeDirectorySource != nil
+    }
+
+    private func stopWatchingStore() {
+        pendingStorePoll?.cancel()
+        pendingStorePoll = nil
+        storeDirectorySource?.cancel()
+        storeDirectorySource = nil
+        storeFileSource?.cancel()
+        storeFileSource = nil
+    }
+
+    /// Polls once the store's writes have settled, so a burst of them costs one poll.
+    private func storeChanged() {
+        guard isRunning else {
+            return
+        }
+        pendingStorePoll?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isRunning else {
+                    return
+                }
+                self.storeFileSource?.cancel()
+                self.storeFileSource = nil
+                _ = self.startWatchingStore()
+                self.poll()
+            }
+        }
+        pendingStorePoll = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    /// A source that calls back on the main thread when the file or directory at the URL changes.
+    private static func source(
+        for url: URL,
+        events: DispatchSource.FileSystemEvent,
+        handler: @escaping @MainActor () -> Void
+    ) -> DispatchSourceFileSystemObject? {
+        let descriptor = open(url.path, O_EVTONLY)
+        guard descriptor >= 0 else {
+            return nil
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: events, queue: .main)
+        source.setEventHandler {
+            MainActor.assumeIsolated {
+                handler()
+            }
+        }
+        source.setCancelHandler {
+            close(descriptor)
+        }
+        source.resume()
+        return source
     }
 
     /// Puts the original wallpaper back on the given screen, if a generated one is showing.
