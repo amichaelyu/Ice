@@ -229,7 +229,7 @@ final class MenuBarOverlayPanel: NSPanel {
                     // Must be run async, or this will not remove the flags.
                     self.updateFlags.removeAll()
                 }
-                let windows = WindowInfo.createWindows(option: .onScreen)
+                let windows = Self.onScreenWindows()
                 if validate(for: .updates, with: windows) {
                     performUpdates(for: flags, windows: windows, screen: owningScreen)
                 }
@@ -245,6 +245,23 @@ final class MenuBarOverlayPanel: NSPanel {
         }
 
         cancellables = c
+    }
+
+    /// The on-screen windows, and when they were listed.
+    private static var recentWindows: (listedAt: ContinuousClock.Instant, windows: [WindowInfo])?
+
+    /// Returns the on-screen windows, listing them only if they were not listed a moment ago.
+    ///
+    /// There is one panel per display, and every panel updates for the same mouse-up or timer
+    /// tick, each listing every window on screen for it. One list serves them all.
+    private static func onScreenWindows() -> [WindowInfo] {
+        let now = ContinuousClock.now
+        if let recentWindows, now - recentWindows.listedAt < .milliseconds(100) {
+            return recentWindows.windows
+        }
+        let windows = WindowInfo.createWindows(option: .onScreen)
+        recentWindows = (now, windows)
+        return windows
     }
 
     /// Inserts the given update flag into the panel's current list of update flags.
