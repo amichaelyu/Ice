@@ -152,7 +152,17 @@ final class HIDEventManager: ObservableObject {
     private(set) lazy var mouseDraggedMonitor = EventMonitor.universal(
         for: .leftMouseDragged
     ) { [weak self] event in
-        if let self, isEnabled, let appState, let screen = bestScreen(appState: appState) {
+        // Every drag anywhere comes through here, so the cheap checks that rule out all but a
+        // Command-drag begun on the bar come before looking for the screen.
+        if
+            let self,
+            isEnabled,
+            !isDraggingMenuBarItem,
+            event.modifierFlags.contains(.command),
+            leftMouseDownLocation != nil,
+            let appState,
+            let screen = bestScreen(appState: appState)
+        {
             handleMenuBarItemDragStart(with: event, appState: appState, screen: screen)
         }
         return event
