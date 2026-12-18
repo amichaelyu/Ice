@@ -34,7 +34,7 @@ final class ItemImageStore27 {
     /// The margin left on each side of a glyph, in points, so items are spaced evenly and
     /// with the menu bar's own rhythm: its glyphs sit 18 to 29 points apart, median 22
     /// (measured on macOS 27.0), which is twice this margin.
-    private static let glyphMargin: CGFloat = 11
+    private nonisolated static let glyphMargin: CGFloat = 11
 
     private let logger = Logger(category: "ItemImageStore27")
     private let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -45,6 +45,10 @@ final class ItemImageStore27 {
 
     /// The capture under way, so captures follow one another instead of overlapping.
     private var captureTask: Task<Void, Never>?
+
+    /// Counts the times every image was dropped, so tiles processed for a capture that began
+    /// before are not stored after.
+    private var discardGeneration = 0
 
     /// Counts the captures started, so only the last one clears ``captureTask``.
     private var captureGeneration = 0
@@ -101,6 +105,7 @@ final class ItemImageStore27 {
 
     /// Drops every stored image, so they are captured again.
     private func discardImages() {
+        discardGeneration += 1
         loaded.removeAll()
         index.removeAll()
         photoSchedule = PhotoSchedule27()
@@ -126,7 +131,7 @@ final class ItemImageStore27 {
         else {
             return nil
         }
-        guard !entry.cutFromBar || isUsable(cgImage, key: key) else {
+        guard !entry.cutFromBar || Self.isUsable(cgImage, key: key, logger: logger) else {
             // Stored before this check existed, or stored against a wallpaper that defeated it.
             // Forgetting it is what lets `photographMissing` take the item again.
             index[key] = nil
@@ -280,27 +285,10 @@ final class ItemImageStore27 {
         if let fromBarWindow {
             let (barImage, windowFrame, scale) = fromBarWindow
             let settled = ItemImages27.settledTags(before: frames(items), after: frames(await MenuBarItemProvider27.items()))
-            var skipped = 0
-            var stored = 0
-            for item in items where item.isOnScreen && !item.isControlItem && !concealedPIDs.contains(item.ownerPID) {
-                guard settled.contains(item.tag.description) else {
-                    skipped += 1
-                    continue
-                }
-                guard
-                    let rect = ItemImages27.cropRect(itemFrame: item.bounds, stripFrame: windowFrame, scale: scale),
-                    let image = barImage.cropping(to: rect),
-                    let glyph = glyphOnTransparency(image, scale: scale)
-                else {
-                    continue
-                }
-                if store(glyph, scale: scale, key: item.tag.description, cutFromBar: false) {
-                    stored += 1
-                }
+            let (tiles, skipped) = tilesToCut(of: items, concealedPIDs: concealedPIDs, settled: settled) { item in
+                ItemImages27.cropRect(itemFrame: item.bounds, stripFrame: windowFrame, scale: scale)
             }
-            if stored > 0 {
-                writeIndex()
-            }
+            let stored = await storeGlyphs(from: barImage, tiles: tiles, scale: scale, cutFromBar: false)
             logger.debug("Stored \(stored, privacy: .public) item images from MenuBarAgent's bar window, skipped \(skipped, privacy: .public) that moved")
             return
         }
@@ -309,46 +297,165 @@ final class ItemImageStore27 {
         }
         let (strip, scale) = captured
         let settled = ItemImages27.settledTags(before: frames(items), after: frames(await MenuBarItemProvider27.items()))
-        var skipped = 0
-        var stored = 0
-        // MenuBarAgent draws every glyph on a bar in one colour, white or black. Deciding which
-        // for the whole strip, rather than tile by tile, keeps a dark patch of wallpaper behind
-        // one item from passing for its glyph (see `ItemImages27.toneVotes`).
-        var votes = (light: 0, dark: 0)
-        for item in items where item.isOnScreen && !item.isControlItem && !concealedPIDs.contains(item.ownerPID) {
-            guard
-                settled.contains(item.tag.description),
-                let rect = ItemImages27.cropRect(itemFrame: item.bounds, stripFrame: stripFrame, scale: scale),
-                let crop = strip.cropping(to: rect),
-                let pixels = Self.pixels(of: crop)
-            else {
-                continue
-            }
-            let tileVotes = ItemImages27.toneVotes(pixels: pixels, width: crop.width, height: crop.height)
-            votes.light += tileVotes.light
-            votes.dark += tileVotes.dark
+        let (tiles, skipped) = tilesToCut(of: items, concealedPIDs: concealedPIDs, settled: settled) { item in
+            ItemImages27.cropRect(itemFrame: item.bounds, stripFrame: stripFrame, scale: scale)
         }
-        let tone: ItemImages27.GlyphTone? = votes.light + votes.dark == 0 ? nil : (votes.light >= votes.dark ? .light : .dark)
+        let stored = await storeGlyphs(from: strip, tiles: tiles, scale: scale, cutFromBar: true)
+        logger.debug("Stored \(stored, privacy: .public) item images from display \(displayID, privacy: .public), skipped \(skipped, privacy: .public) that moved")
+    }
+
+    // MARK: Processing Tiles
+
+    /// One item to cut from a photograph: where it is in it, and what is stored for it now.
+    ///
+    /// Marked `@unchecked Sendable` to go to the processing task: the images are immutable.
+    private struct Tile: @unchecked Sendable {
+        let key: String
+        let rect: CGRect
+        let existing: CapturedImage?
+        let existingCutFromBar: Bool?
+    }
+
+    /// A photograph on its way to the processing task.
+    private struct Photograph: @unchecked Sendable {
+        let image: CGImage
+    }
+
+    /// A glyph that differs from what is stored for its item, with its PNG encoding.
+    private struct ProcessedTile: @unchecked Sendable {
+        let key: String
+        let image: CGImage
+        let png: Data?
+    }
+
+    /// The tiles to cut for the items that are drawn and stood still through the capture, and
+    /// how many drawn items moved.
+    private func tilesToCut(
+        of items: [MenuBarItem],
+        concealedPIDs: Set<pid_t>,
+        settled: Set<String>,
+        rect: (MenuBarItem) -> CGRect?
+    ) -> (tiles: [Tile], skipped: Int) {
+        var tiles = [Tile]()
+        var skipped = 0
         for item in items where item.isOnScreen && !item.isControlItem && !concealedPIDs.contains(item.ownerPID) {
-            guard settled.contains(item.tag.description) else {
+            let key = item.tag.description
+            guard settled.contains(key) else {
                 skipped += 1
                 continue
             }
-            guard
-                let rect = ItemImages27.cropRect(itemFrame: item.bounds, stripFrame: stripFrame, scale: scale),
-                let image = strip.cropping(to: rect),
-                let glyph = withoutBackground(image, scale: scale, tone: tone)
-            else {
+            guard let rect = rect(item) else {
                 continue
             }
-            if store(glyph, scale: scale, key: item.tag.description, cutFromBar: true) {
-                stored += 1
+            tiles.append(Tile(key: key, rect: rect, existing: image(forKey: key), existingCutFromBar: index[key]?.cutFromBar))
+        }
+        return (tiles, skipped)
+    }
+
+    /// Cuts the tiles from the photograph, stores those that changed, and returns how many.
+    ///
+    /// The pixel work — keying out the bar, tinting, padding, and comparing each tile with the
+    /// stored one — runs off the main thread. It ran on it for every item of every capture,
+    /// which the layout window and search panel ask for every three seconds.
+    private func storeGlyphs(from photograph: CGImage, tiles: [Tile], scale: CGFloat, cutFromBar: Bool) async -> Int {
+        guard !tiles.isEmpty else {
+            return 0
+        }
+        let colour = Self.glyphColor()
+        let logger = logger
+        let generation = discardGeneration
+        let photograph = Photograph(image: photograph)
+        let processed = await Task.detached(priority: .userInitiated) {
+            Self.process(tiles, from: photograph.image, scale: scale, cutFromBar: cutFromBar, colour: colour, logger: logger)
+        }.value
+        guard generation == discardGeneration else {
+            // The appearance changed while the tiles were processed, in the colour it had.
+            return 0
+        }
+        let directory = directory
+        for tile in processed {
+            let fileName = ItemImages27.fileName(forTag: tile.key)
+            loaded[tile.key] = CapturedImage(cgImage: tile.image, scale: scale)
+            index[tile.key] = IndexEntry(fileName: fileName, scale: scale, cutFromBar: cutFromBar)
+            guard let data = tile.png else {
+                continue
+            }
+            Task.detached(priority: .utility) {
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try? data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
             }
         }
-        if stored > 0 {
+        if !processed.isEmpty {
             writeIndex()
         }
-        logger.debug("Stored \(stored, privacy: .public) item images from display \(displayID, privacy: .public), skipped \(skipped, privacy: .public) that moved")
+        return processed.count
+    }
+
+    /// The glyphs of the given tiles that are usable and differ from what is stored for them.
+    private nonisolated static func process(
+        _ tiles: [Tile],
+        from photograph: CGImage,
+        scale: CGFloat,
+        cutFromBar: Bool,
+        colour: (r: UInt8, g: UInt8, b: UInt8),
+        logger: Logger
+    ) -> [ProcessedTile] {
+        let crops = tiles.map { photograph.cropping(to: $0.rect) }
+        // MenuBarAgent draws every glyph on a bar in one colour, white or black. Deciding which
+        // for the whole strip, rather than tile by tile, keeps a dark patch of wallpaper behind
+        // one item from passing for its glyph (see `ItemImages27.toneVotes`).
+        var tone: ItemImages27.GlyphTone?
+        if cutFromBar {
+            var votes = (light: 0, dark: 0)
+            for crop in crops {
+                guard let crop, let pixels = pixels(of: crop) else {
+                    continue
+                }
+                let tileVotes = ItemImages27.toneVotes(pixels: pixels, width: crop.width, height: crop.height)
+                votes.light += tileVotes.light
+                votes.dark += tileVotes.dark
+            }
+            tone = votes.light + votes.dark == 0 ? nil : (votes.light >= votes.dark ? .light : .dark)
+        }
+        var processed = [ProcessedTile]()
+        for (tile, crop) in zip(tiles, crops) {
+            guard let crop else {
+                continue
+            }
+            let glyph = cutFromBar
+                ? withoutBackground(crop, scale: scale, tone: tone, colour: colour, logger: logger)
+                : glyphOnTransparency(crop, scale: scale, colour: colour, logger: logger)
+            guard let glyph else {
+                continue
+            }
+            guard !cutFromBar || isUsable(glyph, key: tile.key, logger: logger) else {
+                continue
+            }
+            if
+                let existing = tile.existing,
+                existing.scale == scale,
+                tile.existingCutFromBar == cutFromBar,
+                existing.cgImage.width == glyph.width,
+                existing.cgImage.height == glyph.height,
+                pixels(of: existing.cgImage) == pixels(of: glyph)
+            {
+                continue
+            }
+            processed.append(ProcessedTile(key: tile.key, image: glyph, png: pngData(of: glyph)))
+        }
+        return processed
+    }
+
+    /// The image encoded as PNG.
+    private nonisolated static func pngData(of image: CGImage) -> Data? {
+        guard
+            let data = CFDataCreateMutable(nil, 0),
+            let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil)
+        else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 
     /// Shows the applications of items that have no image for a moment, and captures them.
@@ -487,7 +594,7 @@ final class ItemImageStore27 {
     }
 
     /// The image's pixels, four bytes each, as the image rules expect them.
-    private static func pixels(of image: CGImage) -> [UInt8]? {
+    private nonisolated static func pixels(of image: CGImage) -> [UInt8]? {
         var data = [UInt8](repeating: 0, count: image.width * image.height * 4)
         let drawn = data.withUnsafeMutableBytes { buffer -> Bool in
             guard let context = CGContext(
@@ -509,7 +616,13 @@ final class ItemImageStore27 {
 
     /// The image with the menu bar behind the glyph made transparent, the glyph recoloured
     /// for the panel, and the bar's own padding replaced by an even margin.
-    private func withoutBackground(_ image: CGImage, scale: CGFloat, tone: ItemImages27.GlyphTone?) -> CGImage? {
+    private nonisolated static func withoutBackground(
+        _ image: CGImage,
+        scale: CGFloat,
+        tone: ItemImages27.GlyphTone?,
+        colour: (r: UInt8, g: UInt8, b: UInt8),
+        logger: Logger
+    ) -> CGImage? {
         let width = image.width
         let height = image.height
         let count = width * height * 4
@@ -545,7 +658,7 @@ final class ItemImageStore27 {
         // never reach solid are dropped whole, so the trim below does not keep them either.
         var keyed = ItemImages27.tinted(
             pixels: ItemImages27.droppingFaintMarks(pixels: removed, width: width, height: height),
-            colour: Self.glyphColor()
+            colour: colour
         )
         // The bitmap holds premultiplied colours, so each channel follows the new opacity.
         for index in stride(from: 0, to: count, by: 4) {
@@ -565,7 +678,12 @@ final class ItemImageStore27 {
 
     /// An item cropped from MenuBarAgent's bar window, which is already a glyph on transparency,
     /// recoloured for the panel if it is a template glyph and given an even margin.
-    private func glyphOnTransparency(_ image: CGImage, scale: CGFloat) -> CGImage? {
+    private nonisolated static func glyphOnTransparency(
+        _ image: CGImage,
+        scale: CGFloat,
+        colour: (r: UInt8, g: UInt8, b: UInt8),
+        logger: Logger
+    ) -> CGImage? {
         guard let raw = Self.pixels(of: image) else {
             return nil
         }
@@ -576,7 +694,7 @@ final class ItemImageStore27 {
         var pixels = ItemImages27.clearingFaintAlpha(pixels: raw)
         // Colour icons come through intact and keep their colours.
         if ItemImages27.isMonochrome(pixels: pixels) {
-            let tinted = ItemImages27.tinted(pixels: pixels, colour: Self.glyphColor())
+            let tinted = ItemImages27.tinted(pixels: pixels, colour: colour)
             for index in stride(from: 0, to: pixels.count, by: 4) {
                 let opacity = Double(tinted[index + 3]) / 255
                 for channel in 0..<3 {
@@ -591,7 +709,7 @@ final class ItemImageStore27 {
     }
 
     /// Premultiplied pixels as an image.
-    private static func image(fromPixels pixels: [UInt8], width: Int, height: Int) -> CGImage? {
+    private nonisolated static func image(fromPixels pixels: [UInt8], width: Int, height: Int) -> CGImage? {
         var pixels = pixels
         return pixels.withUnsafeMutableBytes { buffer in
             CGContext(
@@ -611,7 +729,7 @@ final class ItemImageStore27 {
     ///
     /// A fresh tile rather than a crop with margins, because a capture often ends right at the
     /// glyph's edge and then cropping has no room left.
-    private static func padded(_ image: CGImage, pixels: [UInt8], scale: CGFloat) -> CGImage? {
+    private nonisolated static func padded(_ image: CGImage, pixels: [UInt8], scale: CGFloat) -> CGImage? {
         let height = image.height
         guard let columns = ItemImages27.glyphColumns(pixels: pixels, width: image.width, height: height) else {
             return nil
@@ -644,7 +762,7 @@ final class ItemImageStore27 {
     /// image at all, so nothing ever replaced it, and on a notched Mac opening the layout window
     /// does not help either — macOS folds most items away and they cannot be photographed there.
     /// Three such tiles stood for a week on @jasonsmithio's machine (jordanbaird/Ice#995).
-    private func isUsable(_ image: CGImage, key: String) -> Bool {
+    private nonisolated static func isUsable(_ image: CGImage, key: String, logger: Logger) -> Bool {
         guard let pixels = Self.pixels(of: image) else {
             return true
         }
@@ -653,36 +771,6 @@ final class ItemImageStore27 {
         }
         logger.notice("Refusing a tile of \(key, privacy: .public): the bar is still behind the glyph")
         return false
-    }
-
-    /// Stores the image unless it is refused or matches the stored one, and returns whether it
-    /// was written.
-    private func store(_ image: CGImage, scale: CGFloat, key: String, cutFromBar: Bool) -> Bool {
-        guard !cutFromBar || isUsable(image, key: key) else {
-            return false
-        }
-        if
-            let existing = self.image(forKey: key),
-            existing.scale == scale,
-            index[key]?.cutFromBar == cutFromBar,
-            existing.cgImage.width == image.width,
-            existing.cgImage.height == image.height,
-            Self.pixels(of: existing.cgImage) == Self.pixels(of: image)
-        {
-            return false
-        }
-        let fileName = ItemImages27.fileName(forTag: key)
-        loaded[key] = CapturedImage(cgImage: image, scale: scale)
-        index[key] = IndexEntry(fileName: fileName, scale: scale, cutFromBar: cutFromBar)
-        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
-            return true
-        }
-        let directory = directory
-        Task.detached(priority: .utility) {
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try? data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
-        }
-        return true
     }
 
     private func writeIndex() {
