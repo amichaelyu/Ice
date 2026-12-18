@@ -58,17 +58,22 @@ extension MenuBarItemService {
 
         /// Returns the source process identifier for the given window.
         func sourcePID(for window: WindowInfo) async -> pid_t? {
+            // The request is answered synchronously, and the service can take a while (it waits
+            // for the item to stop moving), so it is sent from the connection's own queue rather
+            // than holding a thread of the Swift concurrency pool for the length of it.
             await withCheckedContinuation { continuation in
-                guard let response = session.send(request: .sourcePID(window)) else {
-                    logger.error("Source PID request returned nil")
-                    continuation.resume(returning: nil)
-                    return
-                }
-                if case .sourcePID(let pid) = response {
-                    continuation.resume(returning: pid)
-                } else {
-                    logger.error("Source PID request returned invalid response \(String(describing: response))")
-                    continuation.resume(returning: nil)
+                queue.async { [session, logger] in
+                    guard let response = session.send(request: .sourcePID(window)) else {
+                        logger.error("Source PID request returned nil")
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    if case .sourcePID(let pid) = response {
+                        continuation.resume(returning: pid)
+                    } else {
+                        logger.error("Source PID request returned invalid response \(String(describing: response))")
+                        continuation.resume(returning: nil)
+                    }
                 }
             }
         }
