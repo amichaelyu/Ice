@@ -113,9 +113,27 @@ final class MenuBarItemImageCache: ObservableObject {
         var c = Set<AnyCancellable>()
 
         if let appState {
+            let navigationState = appState.navigationState
             Publishers.Merge3(
-                // Update every 3 seconds at minimum.
-                Timer.publish(every: 3, on: .main, in: .default).autoconnect().replace(with: true),
+                // Update every 3 seconds at minimum, while anything that shows the images is
+                // presented. `updateCache` does nothing otherwise, and the timer ran regardless.
+                Publishers.CombineLatest3(
+                    navigationState.$isIceBarPresented,
+                    navigationState.$isSearchPresented,
+                    navigationState.$isSettingsPresented
+                )
+                .map { $0 || $1 || $2 }
+                .removeDuplicates()
+                .map { isPresented -> AnyPublisher<Bool, Never> in
+                    guard isPresented else {
+                        return Empty().eraseToAnyPublisher()
+                    }
+                    return Timer.publish(every: 3, on: .main, in: .default)
+                        .autoconnect()
+                        .map { _ in true }
+                        .eraseToAnyPublisher()
+                }
+                .switchToLatest(),
 
                 // Update when the active space or screen parameters change.
                 Publishers.Merge(
@@ -336,7 +354,11 @@ final class MenuBarItemImageCache: ObservableObject {
                 for (tag, standIn) in standIns where merged[tag]?.isStandIn ?? true {
                     merged[tag] = standIn
                 }
-                images = merged
+                // The store hands back the same images until they change, so most updates
+                // change nothing, and publishing anyway redrew every item that shows one.
+                if merged != images {
+                    images = merged
+                }
             }
             return
         }

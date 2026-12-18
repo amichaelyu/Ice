@@ -136,10 +136,24 @@ final class MenuBarManager: ObservableObject {
             }
             .store(in: &c)
 
+        // The average colour is only worked out while the settings window is shown (see
+        // `updateAverageColorInfo`), so the timer runs only then, rather than for as long as Ice.
         $settingsWindow
             .removeNil()
-            .flatMap { $0.publisher(for: \.isVisible) }
-            .discardMerge(Timer.publish(every: 5, on: .main, in: .default).autoconnect())
+            .map { $0.publisher(for: \.isVisible) }
+            .switchToLatest()
+            .removeDuplicates()
+            .map { isVisible -> AnyPublisher<Void, Never> in
+                guard isVisible else {
+                    return Just(()).eraseToAnyPublisher()
+                }
+                return Timer.publish(every: 5, on: .main, in: .default)
+                    .autoconnect()
+                    .map { _ in () }
+                    .prepend(())
+                    .eraseToAnyPublisher()
+            }
+            .switchToLatest()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.updateAverageColorInfo()
