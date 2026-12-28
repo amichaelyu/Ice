@@ -97,6 +97,7 @@ extension MigrationManager {
                 let sectionDict = sectionsArray.first(where: { $0["name"] as? String == name.rawValue0_8_0 }),
                 let hotkeyDict = sectionDict["hotkey"] as? [String: Int],
                 let key = hotkeyDict["key"],
+                UInt16(exactly: key) != nil,
                 let modifiers = hotkeyDict["modifiers"]
             else {
                 continue

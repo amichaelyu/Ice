@@ -446,7 +446,8 @@ extension NSBezierPath {
     ///   - color: The color of the drawn shadow.
     ///   - radius: The radius of the drawn shadow.
     func drawShadow(color: NSColor, radius: CGFloat) {
-        guard let context = NSGraphicsContext.current else {
+        // Asking an empty path for its bounds raises an exception.
+        guard !isEmpty, let context = NSGraphicsContext.current else {
             return
         }
 

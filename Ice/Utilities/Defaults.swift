@@ -126,6 +126,17 @@ enum Defaults {
         }
     }
 
+    /// Retrieves the number for the given key, and, if it is present,
+    /// assigns it to the given `inout` parameter, limited to a range.
+    ///
+    /// Settings can be edited outside the app, and a number far out of
+    /// range crashes when it is converted to an integer or a duration.
+    static func ifPresent(key: Key, assign value: inout Double, in range: ClosedRange<Double>) {
+        if let found = object(forKey: key) as? Double, !found.isNaN {
+            value = found.clamped(to: range)
+        }
+    }
+
     /// Retrieves the value for the given key, and, if it is
     /// present, performs the given closure.
     static func ifPresent<Value>(key: Key, body: (Value) throws -> Void) rethrows {

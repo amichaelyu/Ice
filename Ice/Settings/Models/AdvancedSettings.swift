@@ -75,10 +75,10 @@ final class AdvancedSettings: ObservableObject {
         Defaults.ifPresent(key: .showAllSectionsOnUserDrag, assign: &showAllSectionsOnUserDrag)
         Defaults.ifPresent(key: .hideApplicationMenus, assign: &hideApplicationMenus)
         Defaults.ifPresent(key: .enableSecondaryContextMenu, assign: &enableSecondaryContextMenu)
-        Defaults.ifPresent(key: .showOnHoverDelay, assign: &showOnHoverDelay)
+        Defaults.ifPresent(key: .showOnHoverDelay, assign: &showOnHoverDelay, in: 0...3600)
         Defaults.ifPresent(key: .showCaptureIndicator, assign: &showCaptureIndicator)
         Defaults.ifPresent(key: .showFocusIndicator, assign: &showFocusIndicator)
-        Defaults.ifPresent(key: .tempShowInterval, assign: &tempShowInterval)
+        Defaults.ifPresent(key: .tempShowInterval, assign: &tempShowInterval, in: 0...3600)
         Defaults.ifPresent(key: .detailedLogging, assign: &detailedLogging)
 
         Defaults.ifPresent(key: .macOS27HidingMethod) { (rawValue: String) in
