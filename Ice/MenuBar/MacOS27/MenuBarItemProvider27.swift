@@ -656,7 +656,7 @@ enum MenuBarItemProvider27 {
         else {
             return nil
         }
-        return CGRect(origin: position, size: size)
+        return FrameSanity27.checked(CGRect(origin: position, size: size))
     }
 }
 

@@ -95,6 +95,9 @@ enum ItemImages27 {
     /// rectangle are background almost everywhere, so the most common colour among them is
     /// the background. Pixels are `RGBA`, eight bits each, row by row.
     static func backgroundColor(pixels: [UInt8], width: Int, height: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+        guard width > 0, height > 0 else {
+            return (0, 0, 0)
+        }
         var counts = [UInt32: Int]()
         func count(x: Int, y: Int) {
             let offset = (y * width + x) * 4

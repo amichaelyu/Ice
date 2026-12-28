@@ -74,7 +74,9 @@ enum ApplicationMenuArea27 {
             // the titles until the exact measurement arrives.
             reach = max(reach, (itemsLeftEdge - display.minX) / 2)
         }
-        let width = min(max(reach, 0), display.width)
+        // `max` and `min` pass on a value that is not a number, and a width that is not one
+        // contains every point or none.
+        let width = reach.isNaN ? 0 : min(max(reach, 0), display.width)
         // The bar's own top and height, not the menus': displays of different heights put their
         // bars at different places in the global coordinates — the built-in one here starts 98
         // points down — and a rect carrying the other display's y contains nothing on this one.

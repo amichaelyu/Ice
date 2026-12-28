@@ -30,6 +30,14 @@ extension IceColor: Codable {
                 debugDescription: "Invalid ICC profile data"
             )
         }
+        // `CGColor` reads one component per channel and one for alpha, however many there are.
+        guard components.count == colorSpace.numberOfComponents + 1 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .components,
+                in: container,
+                debugDescription: "Expected \(colorSpace.numberOfComponents + 1) components, found \(components.count)"
+            )
+        }
         guard let cgColor = CGColor(colorSpace: colorSpace, components: &components) else {
             throw DecodingError.dataCorrupted(
                 DecodingError.Context(

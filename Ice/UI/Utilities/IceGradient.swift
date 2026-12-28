@@ -139,7 +139,12 @@ struct IceGradient: Codable, Hashable {
         var count: CGFloat = 0
 
         for color in colors {
-            guard let components = color.components else {
+            // A gradient of greys gives back greys, which have two components instead of four.
+            guard
+                let color = color.converted(to: colorSpace, intent: .defaultIntent, options: nil),
+                let components = color.components,
+                components.count == 4
+            else {
                 continue
             }
             totals.red += components[0]
@@ -147,6 +152,10 @@ struct IceGradient: Codable, Hashable {
             totals.blue += components[2]
             totals.alpha += components[3]
             count += 1
+        }
+
+        guard count > 0 else {
+            return nil
         }
 
         var components: [CGFloat] = [

@@ -1444,7 +1444,8 @@ extension HIDEventManager {
                 value(child, kAXEnabledAttribute) as? Bool == true,
                 let frameValue = value(child, "AXFrame"),
                 CFGetTypeID(frameValue) == AXValueGetTypeID(),
-                AXValueGetValue(frameValue as! AXValue, .cgRect, &frame) // swiftlint:disable:this force_cast
+                AXValueGetValue(frameValue as! AXValue, .cgRect, &frame), // swiftlint:disable:this force_cast
+                let frame = FrameSanity27.checked(frame)
             else {
                 if timedOut {
                     return nil

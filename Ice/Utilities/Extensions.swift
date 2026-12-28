@@ -160,6 +160,10 @@ extension CGImage {
             }
         }
 
+        guard count > 0 else {
+            return nil // Every pixel is below the threshold, so there is no color to speak of.
+        }
+
         // Components are currently in integer format (0 to 255), but need
         // to be converted to floating point (0 to 1). Makes more sense to
         // scale the count up to match the components, rather than scale

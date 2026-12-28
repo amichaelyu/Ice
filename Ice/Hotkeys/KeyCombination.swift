@@ -71,7 +71,12 @@ extension KeyCombination: Codable {
             let description = "Expected 2 encoded values, found \(container.count ?? 0)"
             throw DecodingError.dataCorruptedError(in: container, debugDescription: description)
         }
-        self.key = try KeyCode(rawValue: container.decode(Int.self))
+        let keyCode = try container.decode(Int.self)
+        // Virtual key codes are 16 bits wide, and are converted to that without a check later on.
+        guard UInt16(exactly: keyCode) != nil else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid key code \(keyCode)")
+        }
+        self.key = KeyCode(rawValue: keyCode)
         self.modifiers = try Modifiers(rawValue: container.decode(Int.self))
     }
 
