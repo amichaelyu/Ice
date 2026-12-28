@@ -170,22 +170,26 @@ struct Fuzz27Tests {
                 pacer.didApply(target, wrote: !wanted.isEmpty, at: now)
                 if !wanted.isEmpty {
                     writes.append(now)
-                    checkAt = now + 0.8
+                    checkAt = now + 0.1
                 }
             }
-            func request() {
-                if case .writeNow = pacer.request(concealed, at: now) { apply(concealed) }
+            func request(isCorrection: Bool = false) {
+                if case .writeNow = pacer.request(concealed, at: now, isCorrection: isCorrection) { apply(concealed) }
             }
             func tick(_ step: Double) {
                 now += step
                 if let due = pacer.takeDue(at: now) { apply(due) }
                 if let at = checkAt, now >= at {
                     checkAt = nil
-                    guard pacer.pending == nil, !changes(concealed).isEmpty else { return }
+                    guard pacer.pending == nil else {
+                        checkAt = now + 0.1
+                        return
+                    }
+                    guard !changes(concealed).isEmpty else { return }
                     if let retryAt = limiter.take(at: now) {
                         checkAt = max(retryAt, now + 0.8)
                     } else {
-                        request()
+                        request(isCorrection: true)
                     }
                 }
             }
@@ -198,12 +202,13 @@ struct Fuzz27Tests {
                 case 1:
                     layout[Self.bundles.randomElement(using: &random)!] = random.section()
                     request()
+                    checkAt = now + 0.1
                 case 2, 3: // MenuBarAgent resets a switch, or starts tracking an application.
                     states[Self.bundles.randomElement(using: &random)!] = random.chance(80)
-                    checkAt = now + 0.8
+                    checkAt = now + 0.1
                 default: break
                 }
-                tick(Double(random.int(1...30)) / 10)
+                tick(Double(random.int(1...30)) / 20)
             }
             for _ in 0..<200 { tick(0.5) }
             #expect(changes(concealed).isEmpty, "seed \(seed)")

@@ -67,8 +67,8 @@ final class NativeAllowListConcealer27 {
     /// sections, so it is Ice's to bring back when that section is shown. Left unrecorded, as the
     /// user's own choice, it was never turned on again, and a revealed always-hidden section
     /// drew nothing (seen on macOS 27.0.1, 2026-10-29). One that is not tracked yet — it has never
-    /// created an item — cannot be turned off until MenuBarAgent adds it, which
-    /// ``needsChange(concealed:managed:)`` then notices.
+    /// created an item — cannot be turned off until MenuBarAgent adds it: an entry
+    /// written for it is ignored, so ``needsChange(concealed:managed:)`` is asked until then.
     ///
     /// - Returns: Whether the preference was written; the caller spaces writes out (see `WritePacer27`).
     @discardableResult

@@ -45,6 +45,10 @@ struct WritePacer27<Request: Equatable> {
     /// The request waiting for the spacing to pass.
     private(set) var pending: Request?
 
+    /// Whether a correction is owed: what was applied last does not hold any more, so a request
+    /// equal to it still has something to write.
+    private var owesCorrection = false
+
     init(minimumSpacing: Double) {
         self.minimumSpacing = minimumSpacing
     }
@@ -62,12 +66,16 @@ struct WritePacer27<Request: Equatable> {
     /// Outside the spacing a request is always written, even one equal to the last: the caller
     /// skips a write that would change nothing, and applying again is how it notices changes
     /// made by others, such as an application MenuBarAgent has only now started tracking.
-    mutating func request(_ request: Request, at now: Double) -> Decision {
+    ///
+    /// - Parameter isCorrection: Whether what was written last is known not to hold any more, so
+    ///   that a request equal to it is held inside the spacing rather than dropped.
+    mutating func request(_ request: Request, at now: Double, isCorrection: Bool = false) -> Decision {
         guard let until = nextWriteAllowed(at: now) else {
             pending = nil
             return .writeNow
         }
-        guard request != applied else {
+        owesCorrection = owesCorrection || isCorrection
+        guard owesCorrection || request != applied else {
             pending = nil
             return .dropped
         }
@@ -89,6 +97,7 @@ struct WritePacer27<Request: Equatable> {
     /// Only a write starts the spacing: one that changed nothing set nothing moving.
     mutating func didApply(_ request: Request, wrote: Bool, at now: Double) {
         applied = request
+        owesCorrection = false
         if wrote {
             lastWriteAt = now
         }
@@ -98,6 +107,7 @@ struct WritePacer27<Request: Equatable> {
     mutating func reset() {
         lastWriteAt = nil
         applied = nil
+        owesCorrection = false
         pending = nil
     }
 }
