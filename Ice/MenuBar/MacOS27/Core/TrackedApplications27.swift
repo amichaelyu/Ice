@@ -113,6 +113,49 @@ enum TrackedApplications27 {
         return (result, changed)
     }
 
+    /// The switches to change so that exactly the given applications are off.
+    struct Changes: Equatable {
+        /// Applications to turn off: concealed, and on.
+        var disallow = Set<String>()
+
+        /// Applications to turn back on: Ice's to show, and off.
+        var allow = Set<String>()
+
+        /// Concealed applications that are off already, by Ice's hand or not.
+        var alreadyOff = Set<String>()
+
+        /// Whether the list differs from what Ice wants of it.
+        var isEmpty: Bool {
+            disallow.isEmpty && allow.isEmpty
+        }
+    }
+
+    /// What has to change in the list for the given applications, and no others of Ice's, to be off.
+    ///
+    /// The list itself is the only truth about a switch: MenuBarAgent writes it too, and has reset
+    /// one Ice had turned off (seen on macOS 27.2, 2026-12-27, when a second build of an application
+    /// with the same bundle identifier was launched). So this is always worked out from a fresh
+    /// read, never from what Ice last wrote.
+    ///
+    /// - Parameters:
+    ///   - states: The switches as the list has them now.
+    ///   - recorded: The applications Ice has turned off and not yet back on.
+    ///   - concealed: The applications that are to be off.
+    ///   - managed: The applications in any of Ice's hidden sections. One that is off while its
+    ///     section is shown is turned on even when unrecorded, or it could never be shown again.
+    static func changes(
+        states: [String: Bool],
+        recorded: Set<String>,
+        concealed: Set<String>,
+        managed: Set<String>
+    ) -> Changes {
+        Changes(
+            disallow: concealed.filter { states[$0] == true },
+            allow: recorded.union(managed).subtracting(concealed).filter { states[$0] == false },
+            alreadyOff: concealed.filter { states[$0] == false }
+        )
+    }
+
     /// Decodes the preference's data into the flat array, or `nil` if it is not one.
     static func decode(_ data: Data) -> [Any]? {
         try? PropertyListSerialization.propertyList(from: data, format: nil) as? [Any]

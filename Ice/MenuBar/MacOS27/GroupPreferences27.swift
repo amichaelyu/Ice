@@ -54,9 +54,15 @@ struct GroupPreferences27 {
     private let applicationID: CFString
     private let container: CFString
 
+    /// The directory holding the domain's file. The preferences daemon replaces the file on every
+    /// write, so watching the directory shows each one, whoever made it.
+    let directory: String
+
     private init(group: String) {
         self.applicationID = group as CFString
-        self.container = (NSHomeDirectory() + "/Library/Group Containers/" + group) as CFString
+        let container = NSHomeDirectory() + "/Library/Group Containers/" + group
+        self.container = container as CFString
+        self.directory = container + "/Library/Preferences"
     }
 
     /// The value stored for the given key, or `nil` if there is none or it cannot be read.

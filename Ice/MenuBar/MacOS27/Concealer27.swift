@@ -56,9 +56,18 @@ final class Concealer27: ObservableObject {
     /// What the last update applied, or `nil` once that no longer holds and the next must apply.
     private var lastApplied: Applied?
 
-    /// Applications meant to be concealed that MenuBarAgent did not track at the last native
-    /// apply, so there was no switch to turn off yet (see ``reapplyWhileLaunching(bundleID:)``).
-    private var untrackedConcealed = Set<String>()
+    /// Reports every write of MenuBarAgent's list, Ice's own among them (see ``watchSwitches()``).
+    private var switchWatcher: DispatchSourceFileSystemObject?
+
+    /// The one check of the switches waiting to run (see ``scheduleSwitchCheck(after:)``).
+    private var switchCheck: Task<Void, Never>?
+
+    /// Keeps Ice from fighting without end over a switch something else keeps changing.
+    private var switchCorrections = CorrectionLimiter27(limit: 10, interval: 60)
+
+    /// How long after a write of the list the switches are checked, in seconds: longer than the
+    /// pacer's spacing, so a correction that follows Ice's own write is not dropped as too soon.
+    private static let switchCheckDelay = 0.8
 
     /// Keeps writes of the native switch at least 700 ms apart (see `WritePacer27`).
     ///
@@ -154,6 +163,9 @@ final class Concealer27: ObservableObject {
             logger.error("Neither the native switch nor MenuBarClientCore assertions are available, so items will not be hidden")
             return
         }
+        if nativeIsAvailable {
+            watchSwitches()
+        }
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             observers.append(workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -195,7 +207,7 @@ final class Concealer27: ObservableObject {
             Task { @MainActor in
                 for (bundleID, pid) in launched {
                     if self?.backend == .native {
-                        self?.reapplyWhileLaunching(bundleID: bundleID)
+                        self?.checkWhileLaunching(bundleID: bundleID)
                     } else {
                         self?.showWhileLaunching(bundleID: bundleID, pid: pid)
                     }
@@ -208,6 +220,7 @@ final class Concealer27: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.switchCheck?.cancel()
                 self?.controller.releaseAll()
             }
         })
@@ -291,6 +304,9 @@ final class Concealer27: ObservableObject {
                     }
                     self.nativeIsAvailable = NativeAllowListConcealer27.isAvailable
                     self.nativeFailed = false
+                    if self.nativeIsAvailable {
+                        self.watchSwitches()
+                    }
                     self.logger.notice("Full Disk Access granted; native switch available: \(self.nativeIsAvailable, privacy: .public)")
                     self.update(force: true)
                 }
@@ -449,10 +465,9 @@ final class Concealer27: ObservableObject {
     /// Writes a concealed set through the native switch and notes it with the pacer.
     private func applyNative(concealed: Set<String>, at now: Double) {
         do {
-            let result = try native.apply(concealed: concealed)
-            untrackedConcealed = result.untracked
-            nativePacer.didApply(concealed, wrote: result.wrote, at: now)
-            if result.wrote {
+            let wrote = try native.apply(concealed: concealed, managed: managedBundleIDs)
+            nativePacer.didApply(concealed, wrote: wrote, at: now)
+            if wrote {
                 // The bar moves now, which for a held write is later than the request, so heavy
                 // work waits for this movement too.
                 lastChangeAt = .now
@@ -462,13 +477,14 @@ final class Concealer27: ObservableObject {
             logger.error("Could not apply concealment through the native switch: \(error, privacy: .public)")
             // A switch that cannot be found or read now will not be in a moment either, so
             // assessment mode takes over for the rest of the run. A write that did not
-            // synchronize is tried again at the next change.
+            // synchronize is tried again shortly.
             switch error as? NativeAllowListConcealer27.Failure {
             case .unavailable, .unreadable:
                 nativeFailed = true
                 update(force: true)
             default:
                 lastApplied = nil
+                scheduleSwitchCheck(after: Self.switchCheckDelay)
             }
         }
     }
@@ -480,24 +496,102 @@ final class Concealer27: ObservableObject {
         nativePacer.reset()
     }
 
-    /// Applies the native switch again while a hidden application launches.
+    /// Checks the native switches while a hidden application launches.
     ///
-    /// MenuBarAgent consults the switch when an item is created, so an application that is
-    /// already tracked was turned off while it was not running and needs nothing here. One it
-    /// has never seen has no switch until its first item exists, and is turned off once it does.
-    private func reapplyWhileLaunching(bundleID: String) {
-        guard untrackedConcealed.contains(bundleID) else {
+    /// MenuBarAgent consults the switch when an item is created, so one that is off keeps the
+    /// application off the bar. It cannot be taken for granted, though: an application never seen
+    /// before has no switch until its first item exists, and one Ice had turned off was found on
+    /// again after a second build with the same bundle identifier ran (macOS 27.2, 2026-12-27).
+    private func checkWhileLaunching(bundleID: String) {
+        guard savedLayout[bundleID].map({ $0 != .visible }) == true else {
             return
         }
         Task { [weak self] in
             for delay in [1, 3, 8] {
                 try? await Task.sleep(for: .seconds(delay))
-                guard let self, backend == .native, untrackedConcealed.contains(bundleID) else {
-                    return
-                }
-                update(force: true)
+                await self?.checkSwitches()
             }
         }
+    }
+
+    /// Watches MenuBarAgent's list, so that a switch changed by anything but Ice is put back.
+    private func watchSwitches() {
+        guard switchWatcher == nil else {
+            return
+        }
+        let directory = GroupPreferences27.controlCenter.directory
+        let descriptor = open(directory, O_EVTONLY)
+        guard descriptor >= 0 else {
+            logger.warning("Cannot watch the Allow in the Menu Bar switches: \(String(cString: strerror(errno)), privacy: .public)")
+            return
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor,
+            eventMask: [.write, .delete, .rename],
+            queue: .main
+        )
+        source.setEventHandler { [weak self, weak source] in
+            MainActor.assumeIsolated {
+                guard let self, let source else {
+                    return
+                }
+                if !source.data.isDisjoint(with: [.delete, .rename]) {
+                    // The directory itself was replaced; what is watched is no longer it.
+                    self.switchWatcher?.cancel()
+                    self.switchWatcher = nil
+                    self.watchSwitches()
+                }
+                self.scheduleSwitchCheck(after: Self.switchCheckDelay)
+            }
+        }
+        source.setCancelHandler {
+            close(descriptor)
+        }
+        switchWatcher = source
+        source.resume()
+    }
+
+    /// Checks the switches once the given time has passed with no other check asked for.
+    private func scheduleSwitchCheck(after delay: Double) {
+        switchCheck?.cancel()
+        switchCheck = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else {
+                return
+            }
+            await self?.checkSwitches()
+        }
+    }
+
+    /// Applies the native switches again if the list no longer says what was last applied.
+    private func checkSwitches() async {
+        await applyTask?.value
+        // A held write reads the list afresh when it lands, and its landing is seen here again.
+        guard backend == .native, !nativeFailed, nativeTrailingWrite == nil else {
+            return
+        }
+        let concealed = lastApplied.map { ConcealmentPlanner27.effectivelyConcealed(sets: $0.target) }
+        if let concealed, !native.needsChange(concealed: concealed, managed: managedBundleIDs) {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let retryAt = switchCorrections.take(at: now) {
+            logger.warning("The Allow in the Menu Bar switches keep changing, so they are left alone for \(retryAt - now, privacy: .public) s")
+            scheduleSwitchCheck(after: max(retryAt - now, Self.switchCheckDelay))
+            return
+        }
+        guard let concealed else {
+            // The last write failed.
+            update()
+            return
+        }
+        logger.notice("The Allow in the Menu Bar switches changed outside Ice, so they are applied again")
+        requestNativeApply(concealed: concealed)
+    }
+
+    /// The applications in any of Ice's hidden sections, shown right now or not.
+    private var managedBundleIDs: Set<String> {
+        SectionLayout27.bundles(in: [.hidden, .alwaysHidden], layout: savedLayout)
     }
 
     /// How many checks in a row have disagreed with ``isOverflowStuck``.
