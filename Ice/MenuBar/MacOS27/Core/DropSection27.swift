@@ -85,12 +85,22 @@ enum DropSection27 {
     /// dividers are invisible on 27, and the leftmost visible place looks just like the place left
     /// of the hidden divider, so reading it as hiding made reordered items vanish.
     ///
+    /// A section holds whole applications, so for one with several items a drop cannot hide just the
+    /// item dragged. Read alone, moving one Stats item past a hidden one hid all of them (seen on
+    /// macOS 27.2, 2027-01-02). So the items left where they were hold their application back: it is
+    /// hidden only once every one of its items lies in a hidden run.
+    ///
     /// - Parameters:
     ///   - picked: The dragged item's frame when the drag began, if it was read.
+    ///   - siblings: The frames of the dragged application's other items.
+    ///   - overflowButton: The bar's overflow button, if it has one. An item folded behind it says
+    ///     nothing about where its user put it.
     ///   - hiddenRevealed: Whether the hidden section was drawn on the bar during the drag.
     static func section(
         dropped: CGRect?,
         picked: CGRect?,
+        siblings: [CGRect] = [],
+        overflowButton: CGRect? = nil,
         runs: Runs,
         current: MacOS27Section,
         hiddenRevealed: Bool
@@ -104,7 +114,28 @@ enum DropSection27 {
         guard hiddenRevealed else {
             return nil
         }
-        return section(dropped: dropped, runs: runs, current: current)
+        guard let result = section(dropped: dropped, runs: runs, current: current) else {
+            return nil
+        }
+        // Becoming more visible hides nothing, so one item is enough to say it.
+        guard result > current else {
+            return result
+        }
+        let held = siblings.reduce(result) { held, sibling in
+            min(held, sibling == overflowButton ? current : hiddenRun(holding: sibling, in: runs) ?? current)
+        }
+        return held > current ? held : nil
+    }
+
+    /// The hidden section whose run an item lies within or left of, or `nil` if it is right of both.
+    private static func hiddenRun(holding frame: CGRect, in runs: Runs) -> MacOS27Section? {
+        if let alwaysHidden = span(runs.alwaysHidden), frame.midX <= alwaysHidden.maxX {
+            return .alwaysHidden
+        }
+        if let hidden = span(runs.hidden), frame.midX <= hidden.maxX {
+            return .hidden
+        }
+        return nil
     }
 
     /// The frame to judge an item by: an item folded behind the overflow button reports a frame

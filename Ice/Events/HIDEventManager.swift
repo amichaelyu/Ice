@@ -738,7 +738,8 @@ extension HIDEventManager {
     /// reach for it. On 27 the order is MenuBarAgent's (see ``beginMenuBarItemDrag27(appState:)``),
     /// so Ice leaves it alone and reads the drop only to learn the section: once the bar has settled
     /// it reads the items again, finds the dragged application's item nearest the drop, and judges it
-    /// against the runs of items the saved layout puts in each section (see `DropSection27`).
+    /// against the runs of items the saved layout puts in each section (see `DropSection27`). The
+    /// application's other items count too, so moving one of several does not hide them all.
     ///
     /// The bar is held as revealed as it was at the drop until the section is saved, so a rehide in
     /// the meantime neither takes the run away before it is read nor hides the old layout: it lands
@@ -772,11 +773,12 @@ extension HIDEventManager {
             // On a notched bar the items that do not fit are folded behind the overflow button,
             // the hidden ones among the first once they are revealed. They still mark where their
             // section runs, and the dragged item may be one of them.
+            let overflowButton = Self.overflowButton27(containing: dropPoint)
             let items = Self.applicationItems27(
                 fresh,
                 concealedPIDs: concealer.concealedPIDs,
                 displayBounds: displayBounds,
-                overflowButton: Self.overflowButton27(containing: dropPoint)
+                overflowButton: overflowButton
             )
             let layout = concealer.savedLayout
             var runs = DropSection27.Runs()
@@ -809,6 +811,8 @@ extension HIDEventManager {
             guard let section = DropSection27.section(
                 dropped: dropped,
                 picked: picked.frame,
+                siblings: ownFrames.filter { $0 != dropped },
+                overflowButton: overflowButton,
                 runs: runs,
                 current: current,
                 hiddenRevealed: hiddenRevealed
